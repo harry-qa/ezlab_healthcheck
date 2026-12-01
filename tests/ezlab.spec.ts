@@ -310,6 +310,10 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     if (r.status === 0)   return 'TIMEOUT';
     if (r.status >= 500)  return 'HTTP_5XX';
     if (r.status === 429) return 'HTTP_429';
+    // '지연 404'(자사 호스트 + 응답 VERY_SLOW_MS 이상)는 오리진 장애 시그니처다 — shouldRetryStatus 가
+    // 타임아웃 계열로 재시도하는 것과 같은 기준. 빠른 404(진짜 없는 페이지)와 지문을 나눠야
+    // fail_streak.py 가 이 계열을 TIMEOUT·5XX 와 같은 '다운'으로 묶어 연속 장애를 이어서 센다.
+    if (r.status === 404 && isOwnHost(r.url) && r.responseTime >= VERY_SLOW_MS) return 'HTTP_404_SLOW';
     if (r.status === 404) return 'HTTP_404';
     if (r.status >= 400)  return 'HTTP_4XX';
     if (/누락 키워드|콘텐츠 이상|렌더 실패/.test(r.symptom)) return 'CONTENT';

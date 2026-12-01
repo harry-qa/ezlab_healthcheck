@@ -124,7 +124,7 @@ for s in recent:
 # 계산 규칙은 GitHub 이슈 생성 게이트와 반드시 같아야 해서 scripts/fail_streak.py 한 곳에 둔다.
 from fail_streak import effective_streak as _eff_streak
 from fail_streak import previous_effective_streak as _prev_eff_streak
-from fail_streak import (should_repeat, new_fingerprints, load_current_fingerprints,
+from fail_streak import (should_repeat, new_fingerprints, repeat_span, load_current_fingerprints,
                          load_history_fingerprints, latest_history_truncated)
 
 _eff, fp_streak, _cnt = _eff_streak(cur, recent, _dt)
@@ -205,7 +205,7 @@ if is_unknown:
               '(브라우저 크래시 / 전체 타임아웃 / 의존성 설치 실패 가능성)\n'
               '이번 런에서는 *사이트 상태가 확인되지 않았습니다* — 실행 로그를 확인해주세요.'
               + (f'\n*{unknown_streak}회 연속* 실행 실패 중입니다.' if unknown_streak > 1 else '')
-              + f'\n계속되면 {REPEAT}런({REPEAT * 30 // 60}시간)마다 다시 알립니다.')
+              + f'\n계속되면 {REPEAT}런({repeat_span(REPEAT)})마다 다시 알립니다.')
 elif is_unstable:
     header = '🟠 이지랩 헬스체크 *간헐 장애 (불안정)*'
     color  = '#d29922'
@@ -223,10 +223,13 @@ elif is_fail:
     types  = ', '.join(sorted({f.get('type', '-') for f in fail_only})) or '-'
     # 연속 실패 횟수를 항상 본문에 남긴다. 첫 '장애 감지' 알림의 POST가 4회 재시도까지 모두 실패해
     # 유실돼도(이후 런은 '지속 중'만 발송), 이 줄로 '몇 회째 지속'인지가 채널에 남아 시작 시점을 알 수 있다.
+    # 지문 이력에는 기록 0건인 런(완전한 PASS)이 키조차 없어서, fp_streak 는 그 사이를 건너뛰고
+    # 더 앞의 FAIL 런까지 이어 셀 수 있다. 같은 장애가 '연속'일 수 있는 최대치는 연속 FAIL 횟수다.
+    same_streak = min(fail_streak, fp_streak) if fp_streak is not None else None
     lines  = [f'*FAIL {fail_c}* · WARN {warn_c} · PASS {pass_c}',
               f'영향 범위: *{types}*',
-              (f'연속 실패: *{fail_streak}회째* (동일 장애 {fp_streak}회 연속)'
-               if fp_streak is not None else f'연속 실패: *{fail_streak}회째*')]
+              (f'연속 실패: *{fail_streak}회째* (동일 장애 {same_streak}회 연속)'
+               if same_streak is not None else f'연속 실패: *{fail_streak}회째*')]
     for i, fr in enumerate(fail_only[:5], 1):
         st  = fr.get('status', 0)
         st_txt = 'timeout' if not st else str(st)
@@ -235,7 +238,7 @@ elif is_fail:
         lines.append(f'…외 {len(fail_only) - 5}건')
     if added_fps:
         lines.append(f'🆕 직전 런 이후 *새로 깨진 곳 {len(added_fps)}건* — 그래서 반복 주기와 별개로 알립니다.')
-    lines.append(f'같은 장애가 이어지면 {REPEAT}런({REPEAT * 30 // 60}시간)마다 다시 알립니다. 새로 깨지는 곳이 생기면 바로 알립니다.')
+    lines.append(f'같은 장애가 이어지면 {REPEAT}런({repeat_span(REPEAT)})마다 다시 알립니다. 새로 깨지는 곳이 생기면 바로 알립니다.')
     body = '\n'.join(lines)
 else:  # recovery
     header = '✅ 이지랩 헬스체크 *복구됨*'

@@ -73,6 +73,14 @@ check('같은 경로 TIMEOUT → 5XX → 알림',
       alert({CUR: [A], P1: [A_TIMEOUT]}, [A], ['FAIL', 'PASS']), (True, 2))
 check('같은 경로 5XX → TIMEOUT → 5XX → 3회째',
       alert({CUR: [A], P1: [A_TIMEOUT], P2: [A]}, [A], ['FAIL', 'FAIL']), (True, 3))
+# 오리진이 멈추면 데이터 페치 타임아웃 뒤 404(지연 404)로도 떨어진다 — 이것도 같은 장애다.
+A_SLOW404 = 'ezlab.im/ko|HTTP_404_SLOW'
+check('같은 경로 TIMEOUT → 지연 404 → 알림',
+      alert({CUR: [A_SLOW404], P1: [A_TIMEOUT]}, [A_SLOW404], ['FAIL', 'PASS']), (True, 2))
+check('같은 경로 지연 404 → 5XX → 지연 404 → 3회째',
+      alert({CUR: [A_SLOW404], P1: [A], P2: [A_SLOW404]}, [A_SLOW404], ['FAIL', 'FAIL']), (True, 3))
+check('빠른 404 → TIMEOUT 은 묶지 않음 → 억제',
+      alert({CUR: [A_TIMEOUT], P1: ['ezlab.im/ko|HTTP_404']}, [A_TIMEOUT], ['FAIL', 'PASS']), (False, 1))
 # 묶는 것은 '서버 다운' 계열뿐이다. 4XX↔404 같은 다른 계열은 여전히 다른 장애.
 check('다른 계열(4XX→404)은 묶지 않음 → 억제',
       alert({CUR: [B_404], P1: [B]}, [B_404], ['FAIL', 'PASS']), (False, 1))

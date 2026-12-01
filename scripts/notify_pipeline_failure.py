@@ -28,6 +28,9 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fail_streak import repeat_span  # noqa: E402  반복 주기 표기를 사이트 알림과 같게
+
 WEBHOOK = os.environ.get('SLACK_WEBHOOK_URL', '').strip()
 ATTEMPTS = 4
 TIMEOUT = 15
@@ -131,7 +134,7 @@ def build_payload(env=os.environ, prev_fails=0):
     status = env.get('HEALTH_STATUS', '').strip()
     lines = []
     if prev_fails:
-        lines.append(f'*{prev_fails + 1}회 연속* 실패 중 — {REPEAT_EVERY}회({REPEAT_EVERY // 2}시간)마다 다시 알립니다.')
+        lines.append(f'*{prev_fails + 1}회 연속* 실패 중 — {REPEAT_EVERY}회({repeat_span(REPEAT_EVERY)})마다 다시 알립니다.')
     if steps:
         lines.append('실패한 단계: *' + '*, *'.join(steps) + '*')
     else:
