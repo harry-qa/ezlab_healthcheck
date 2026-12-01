@@ -92,7 +92,10 @@ jobs:
           echo "RUN_DATETIME=$DATETIME" >> $GITHUB_ENV
 
           mkdir -p reports/$DATETIME
-          cp -r playwright-report/. reports/$DATETIME/
+          # 테스트가 단계 시간 제한에 끊기면 playwright-report/ 가 없다. 여기서 cp 가 실패하면(bash -e)
+          # 아래 UNKNOWN 폴백·상태 이력·알림까지 통째로 건너뛰므로, 없으면 경고만 남기고 계속한다.
+          cp -r playwright-report/. reports/$DATETIME/ 2>/dev/null \
+            || echo "::warning title=리포트 없음::playwright-report/ 가 없어 HTML 리포트 없이 진행합니다 (테스트 미완주 가능성)"
           cp report-status.json reports/$DATETIME/status.json 2>/dev/null || echo '{"status":"UNKNOWN","passCount":0,"failCount":0,"warnCount":0,"serverTimes":{}}' > reports/$DATETIME/status.json
 
           git fetch origin gh-pages 2>/dev/null || true

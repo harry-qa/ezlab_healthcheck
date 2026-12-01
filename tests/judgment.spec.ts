@@ -174,11 +174,13 @@ test.describe('네트워크 실패 판정 (requestfailed)', () => {
 });
 
 test.describe('장애 지문', () => {
-  type Rec = { url: string; status: number; symptom: string; type: string };
+  type Rec = { url: string; status: number; symptom: string; type: string; responseTime?: number };
+  // isOwnHostR · VERY_SLOW_MS 는 아래 '실패 경로 재시도 정책' 블록의 값을 그대로 쓴다(본체와 같은 기준).
   const errorClassOf = (r: Rec): string =>
     r.status === 0 ? 'TIMEOUT' :
     r.status >= 500 ? 'HTTP_5XX' :
     r.status === 429 ? 'HTTP_429' :
+    r.status === 404 && isOwnHostR(r.url) && (r.responseTime ?? 0) >= VERY_SLOW_MS ? 'HTTP_404_SLOW' :
     r.status === 404 ? 'HTTP_404' :
     r.status >= 400 ? 'HTTP_4XX' :
     /누락 키워드|콘텐츠 이상|렌더 실패/.test(r.symptom) ? 'CONTENT' :
@@ -200,6 +202,14 @@ test.describe('장애 지문', () => {
     const a = fingerprintOf({ url: `${B}/ko`, status: 500, symptom: '', type: 'UI' });
     const b = fingerprintOf({ url: `${B}/ko`, status: 404, symptom: '', type: 'UI' });
     expect(a).not.toBe(b);
+  });
+  test('자사 호스트의 지연 404(8초 이상)는 HTTP_404_SLOW, 빠른 404·외부 404는 HTTP_404', () => {
+    expect(fingerprintOf({ url: `${B}/ko/tool/ezzip`, status: 404, symptom: '', type: 'UI', responseTime: 12000 }))
+      .toBe('ezlab.im/ko/tool/ezzip|HTTP_404_SLOW');
+    expect(fingerprintOf({ url: `${B}/ko/tool/ezzip`, status: 404, symptom: '', type: 'UI', responseTime: 300 }))
+      .toBe('ezlab.im/ko/tool/ezzip|HTTP_404');
+    expect(fingerprintOf({ url: 'https://example.com/x', status: 404, symptom: '', type: 'UI', responseTime: 12000 }))
+      .toBe('example.com/x|HTTP_404');
   });
   test('콘텐츠 누락은 CONTENT 계열', () => {
     expect(fingerprintOf({ url: `${B}/ko`, status: 200, symptom: '누락 키워드: 다운로드', type: '콘텐츠' }))

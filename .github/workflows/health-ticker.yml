@@ -51,9 +51,12 @@ jobs:
         # 끊긴 '동안'은 알릴 주체가 없으므로, 적어도 살아난 시점에 공백을 알린다.
         continue-on-error: true
         run: |
+          # 취소된 런은 뺀다 — 동시 실행 그룹에서 더 새 런에 밀려 대기 중 취소된 런은 돈 적이 없는데도
+          # 같은 '(정기)' 제목으로 남아, 이걸 마지막 점검으로 보면 공백이 짧게 잡혀 알림이 빠진다.
+          # (시간 제한으로 끊긴 취소 런도 빠지지만, 그쪽은 공백을 길게 보는 방향이라 알림을 놓치지 않는다)
           last=$(gh run list -R "$REPO" --workflow ezlab-health-check.yml --branch main -L 30 \
-                   --json createdAt,displayTitle,event \
-                   --jq '[.[] | select(.event == "schedule" or .displayTitle == "이지랩 헬스체크 (정기)")][0].createdAt // empty')
+                   --json createdAt,displayTitle,event,conclusion \
+                   --jq '[.[] | select((.event == "schedule" or .displayTitle == "이지랩 헬스체크 (정기)") and .conclusion != "cancelled")][0].createdAt // empty')
           [ -n "$last" ] || { echo "직전 정기 점검을 찾지 못함 — 건너뜀"; exit 0; }
           # 실행기가 처음 켜지는 때(이전에 끝까지 돈 실행기가 없음)의 공백은 '끊김'이 아니라 도입 전 상태다 — 알리지 않는다.
           prior=$(gh run list -R "$REPO" --workflow health-ticker.yml -L 30 --json databaseId,conclusion \

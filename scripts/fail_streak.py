@@ -22,7 +22,9 @@ STATUS_PATH = os.environ.get('REPORT_STATUS', 'report-status.json')
 # 다음 런은 게이트웨이가 502 를 주는(HTTP_5XX) 식으로 번갈아 나온다. 지문이 오류 계열까지
 # 포함해서, 이 둘을 다른 장애로 보면 누적 교집합이 비어 '연속 장애' 알림이 통째로 안 나갔다.
 # 연속 판정에서만 한 계열로 묶는다(리포트·대시보드에 남는 지문 자체는 그대로).
-DOWN_CLASSES = {'TIMEOUT', 'HTTP_5XX'}
+# 지연 404(HTTP_404_SLOW, 자사 호스트에서 8초 넘게 걸린 404)도 같은 장애다 — 오리진이 멈추면
+# 데이터 페치가 타임아웃된 뒤 404 로 떨어진다(ezlab.spec.ts 의 shouldRetryStatus 와 같은 기준).
+DOWN_CLASSES = {'TIMEOUT', 'HTTP_5XX', 'HTTP_404_SLOW'}
 
 
 def normalize_fingerprint(fp):
@@ -131,6 +133,15 @@ def should_repeat(streak, first, every):
     실행기 도입 후 런이 실제로 30분마다 돌아, 매 런 알리면 장애 한 건에 30분마다 같은 알림이 쌓인다.
     """
     return streak >= first and (streak - first) % max(1, every) == 0
+
+
+def repeat_span(runs, minutes_per_run=30):
+    """반복 주기를 사람이 읽는 시간으로 — 정수 나눗셈으로 1.5시간이 '1시간'으로 잘리지 않게 한다."""
+    total = max(0, int(runs)) * minutes_per_run
+    hours, minutes = divmod(total, 60)
+    if hours and minutes:
+        return f'{hours}시간 {minutes}분'
+    return f'{hours}시간' if hours else f'{minutes}분'
 
 
 def new_fingerprints(cur_fps, history_fps, prev_truncated=False):
