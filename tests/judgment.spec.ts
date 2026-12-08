@@ -5,7 +5,8 @@
  * 맞는지를 그걸로 확인할 수 없다. 특히 지금 운영에 떠 있는 결함(OG 이미지 403 등)이
  * 고쳐지면 '403을 잡는지'를 확인할 방법이 사라진다 → 규칙은 여기서 고정한다.
  *
- * 본체와 규칙이 갈라지지 않도록, 아래 구현은 ezlab.spec.ts의 판정부와 동일하게 유지해야 한다.
+ * 점검 페이지·자사 도메인 판정은 judgment-rules.ts 에서 본체와 같은 함수를 import 한다.
+ * 그 밖의 규칙은 아직 복사본이라, 아래 구현은 ezlab.spec.ts의 판정부와 동일하게 유지해야 한다.
  * (본체에서 export 하려면 test 함수 밖으로 빼야 하는데, 그 리팩터링은 별도 작업으로 둔다)
  */
 import { test, expect } from '@playwright/test';
@@ -19,6 +20,14 @@ import {
   attributeReadFailureImpact,
   readLocatorAttribute,
 } from './locator-guard';
+import {
+  OWN_HOST_RE,
+  isOwnHost,
+  isInternalLink,
+  findMaintenancePhrase,
+  judgeMaintenance,
+  visibleTextFromHtml,
+} from './judgment-rules';
 
 // ── ezlab.spec.ts 와 동일한 판정 규칙 ───────────────────────────────
 const AUTH_GATED: { url: RegExp; methods: string[] }[] = []; // 현재 면제 대상 없음 (실측 근거는 본체 주석)
@@ -183,7 +192,7 @@ test.describe('장애 지문', () => {
     r.status === 404 && isOwnHostR(r.url) && (r.responseTime ?? 0) >= VERY_SLOW_MS ? 'HTTP_404_SLOW' :
     r.status === 404 ? 'HTTP_404' :
     r.status >= 400 ? 'HTTP_4XX' :
-    /누락 키워드|콘텐츠 이상|렌더 실패/.test(r.symptom) ? 'CONTENT' :
+    /누락 키워드|콘텐츠 이상|점검 페이지|렌더 실패/.test(r.symptom) ? 'CONTENT' :
     /미감지/.test(r.symptom) ? 'UI_MISSING' :
     /이미지/.test(r.type) ? 'IMAGE' : 'OTHER';
   const fingerprintOf = (r: Rec): string => {
@@ -213,6 +222,10 @@ test.describe('장애 지문', () => {
   });
   test('콘텐츠 누락은 CONTENT 계열', () => {
     expect(fingerprintOf({ url: `${B}/ko`, status: 200, symptom: '누락 키워드: 다운로드', type: '콘텐츠' }))
+      .toBe('ezlab.im/ko|CONTENT');
+  });
+  test('점검 페이지 노출도 CONTENT 계열', () => {
+    expect(fingerprintOf({ url: `${B}/ko`, status: 200, symptom: '점검 페이지 노출: "점검중" 감지 (HTTP 200)', type: '콘텐츠' }))
       .toBe('ezlab.im/ko|CONTENT');
   });
 });
@@ -712,8 +725,7 @@ test.describe('제품 배포 플랫폼 정책', () => {
 // 본체 shouldRetryStatus / retryDelayMs / retryBudgetOk 와 동일하게 유지할 것.
 // 규칙: 성공·4xx는 즉시 확정, 5xx·응답없음(0)만 점진 백오프(2s→4s)로 재시도.
 // 예외(지연 404): 자사 호스트 + 멱등 GET + 응답 8초 이상(오리진 간헐 시그니처)일 때만 재시도.
-const OWN_RETRY_RE = /^(([a-z0-9-]+\.)*ezlab\.im|([a-z0-9-]+\.)*ezdown\.kr)$/i;
-const isOwnHostR = (u: string) => { try { return OWN_RETRY_RE.test(new URL(u).hostname); } catch { return false; } };
+const isOwnHostR = isOwnHost; // 본체와 같은 함수(judgment-rules.ts)
 const VERY_SLOW_MS = 8000;
 const RETRY_BACKOFF_MS = [2000, 4000];
 const retryDelayMs = (attempt: number) =>
@@ -1056,5 +1068,85 @@ test.describe('STEP1 서버 생존 판정', () => {
     const r = judgeStep1(false, [{ first: 200 }, { first: 503, retry: 503 }, { first: 200 }]);
     expect(r.measured).toBe(2);
     expect(r.pass).toBe(false);
+  });
+});
+
+// ── 점검(maintenance) 페이지 판정 ───────────────────────────────────
+// 본체 checkMaintenancePage(STEP4·5·7·8, innerText)와 checkUrl(STEP3, SSR 원문)이 쓰는 함수 그대로다.
+test.describe('점검 페이지 판정', () => {
+  test('200 + 점검 문구 → FAIL', () => {
+    expect(judgeMaintenance(200, '이지랩 서비스 점검중입니다. 잠시 후 다시 이용해 주세요.')).toEqual({ result: 'FAIL', phrase: '점검중' });
+  });
+  test('200 + 점검 문구 없음 → PASS', () => {
+    expect(judgeMaintenance(200, '이지캡처 무료 다운로드 · 화면 캡처 · 스크롤 캡처').result).toBe('PASS');
+  });
+  test('200 이 아니면 점검 판정은 PASS (HTTP 판정이 맡는다)', () => {
+    expect(judgeMaintenance(503, '점검중').result).toBe('PASS');
+  });
+  test("'점검 중'처럼 띄어 쓴 문구도 FAIL", () => {
+    expect(judgeMaintenance(200, '현재 시스템 점검 중입니다').result).toBe('FAIL');
+    expect(judgeMaintenance(200, '점검 중').phrase).toBe('점검중');
+    expect(judgeMaintenance(200, '서비스 준비 중입니다').phrase).toBe('서비스 준비중');
+  });
+  test('4개 언어(ko/en/jp/tw) 점검 문구 모두 FAIL', () => {
+    expect(judgeMaintenance(200, 'We are currently Under   Maintenance.').result).toBe('FAIL');
+    expect(judgeMaintenance(200, 'ただいまメンテナンス 中です').result).toBe('FAIL');
+    expect(judgeMaintenance(200, '系統 維護 中，請稍後再試').result).toBe('FAIL');
+  });
+  test('영문은 단어 경계를 지킨다 — maintenance 단독·다른 단어 속은 PASS', () => {
+    expect(findMaintenancePhrase('Low maintenance file manager')).toBeNull();
+    expect(findMaintenancePhrase('underwater maintenancebot')).toBeNull();
+  });
+  test('<script> 안의 문구 → PASS (보이는 텍스트만 판정, SSR 원문 경로)', () => {
+    const html = '<html><head><style>.x:after{content:"점검중"}</style></head><body><h1>이지랩</h1>'
+      + '<script id="__NEXT_DATA__" type="application/json">{"i18n":{"maint":"서비스 점검중입니다","en":"Under maintenance"}}</script>'
+      + '<script>window.msg = "メンテナンス中"</script><!-- 점검중 --></body></html>';
+    expect(judgeMaintenance(200, visibleTextFromHtml(html)).result).toBe('PASS');
+  });
+  test('<script> 밖 본문의 문구는 SSR 원문 경로에서도 FAIL', () => {
+    const html = '<body><script>var a="x"</script><div class="notice">서비스 <b>점검</b> 중입니다</div></body>';
+    expect(judgeMaintenance(200, visibleTextFromHtml(html)).result).toBe('FAIL');
+  });
+  test('<script> 안의 문구 → PASS (렌더 경로: 실제 브라우저 innerText)', async ({ page }) => {
+    await page.setContent(
+      '<body><main>이지랩 메인</main><script>window.t = "서비스 점검중입니다 / Under maintenance"</script>'
+      + '<div style="display:none">점검중</div></body>',
+    );
+    const text = await page.locator('body').innerText();
+    expect(judgeMaintenance(200, text).result).toBe('PASS');
+  });
+  test('보이는 점검 안내는 렌더 경로에서 FAIL', async ({ page }) => {
+    await page.setContent('<body><div>지금은 <span>점검</span>&nbsp;중입니다</div></body>');
+    const text = await page.locator('body').innerText();
+    expect(judgeMaintenance(200, text).result).toBe('FAIL');
+  });
+});
+
+// ── 링크 내부/외부 판정 ─────────────────────────────────────────────
+// 본체 STEP3 크롤의 isInternal 이 쓰는 함수 그대로다. 예전엔 origin === 'https://ezlab.im' 이라
+// ezdown.kr·www.ezlab.im 이 외부(INFO)로 빠졌다.
+test.describe('링크 내부/외부 판정', () => {
+  test('ezdown.kr 링크는 내부', () => {
+    expect(isInternalLink('https://ezdown.kr/ko/')).toBe(true);
+  });
+  test('www.ezlab.im 링크는 내부', () => {
+    expect(isInternalLink('https://www.ezlab.im/ko/tool/ezzip')).toBe(true);
+  });
+  test('ezlab.im 본 도메인과 상대 경로도 내부', () => {
+    expect(isInternalLink('https://ezlab.im/ko')).toBe(true);
+    expect(isInternalLink('/ko/login', 'https://ezlab.im/ko')).toBe(true);
+  });
+  test('abr.ge 링크는 외부', () => {
+    expect(isInternalLink('https://abr.ge/abc123')).toBe(false);
+  });
+  test('자사 도메인을 흉내 낸 호스트는 외부', () => {
+    expect(isInternalLink('https://ezlab.im.evil.com/ko')).toBe(false);
+    expect(isInternalLink('https://notezdown.kr/')).toBe(false);
+  });
+  test('크롤 내부 판정과 자사 판정(OWN_HOST_RE)이 같은 기준', () => {
+    for (const u of ['https://ezdown.kr/', 'https://www.ezlab.im/', 'https://abr.ge/x', 'https://api.ezlab.im/v1']) {
+      expect(isInternalLink(u)).toBe(OWN_HOST_RE.test(new URL(u).hostname));
+      expect(isInternalLink(u)).toBe(isOwnHost(u));
+    }
   });
 });
