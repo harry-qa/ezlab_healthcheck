@@ -24,6 +24,8 @@ import {
   OWN_HOST_RE,
   isOwnHost,
   isInternalLink,
+  isDownloadFileUrl,
+  toolCollectionGaps,
   findMaintenancePhrase,
   judgeMaintenance,
   visibleTextFromHtml,
@@ -1088,10 +1090,59 @@ test.describe('점검 페이지 판정', () => {
     expect(judgeMaintenance(200, '점검 중').phrase).toBe('점검중');
     expect(judgeMaintenance(200, '서비스 준비 중입니다').phrase).toBe('서비스 준비중');
   });
-  test('4개 언어(ko/en/jp/tw) 점검 문구 모두 FAIL', () => {
+  // 사이트 i18n 번들의 실제 maintenance.title / description 문구(2026-12 확인). 지어낸 문장이 아니라
+  // 운영 점검 페이지에 그대로 뜨는 문구로 검증한다 — 예전 목록은 en·tw 실제 문구를 하나도 못 잡았다.
+  // 번들 원문 중 리뷰에서 확인된 부분만 옮겼다('…'로 생략된 앞뒤는 지어 넣지 않는다).
+  const REAL_MAINTENANCE = {
+    ko: { title: '서버 점검 안내', description: '점검 중에는 서비스 이용이 제한되오니' },
+    en: { title: 'Server Maintenance', description: 'We are currently performing server maintenance' },
+    jp: { title: 'サーバーメンテナンスのお知らせ', description: 'メンテナンス中は' },
+    tw: { title: '伺服器維護公告', description: '我們正在進行伺服器維護。維護期間服務使用將受到限制' },
+  };
+  for (const [lang, m] of Object.entries(REAL_MAINTENANCE)) {
+    test(`실제 점검 페이지 문구(${lang}) — 제목+설명 FAIL, 설명만으로도 FAIL`, () => {
+      expect(judgeMaintenance(200, `${m.title}\n${m.description}`).result).toBe('FAIL');
+      expect(judgeMaintenance(200, m.description).result).toBe('FAIL');
+    });
+  }
+  test('실제 점검 페이지 제목 단독 — ko/jp/tw 는 제목만으로도 FAIL', () => {
+    expect(findMaintenancePhrase('서버 점검 안내')).toBe('서버 점검 안내');
+    expect(findMaintenancePhrase('サーバーメンテナンスのお知らせ')).toBe('サーバーメンテナンスのお知らせ');
+    expect(findMaintenancePhrase('伺服器維護公告')).toBe('伺服器維護公告');
+  });
+  test('실제 문구의 핵심 부분 — tw 원문 설명·en 원문 설명', () => {
+    expect(findMaintenancePhrase('我們正在進行伺服器維護。維護期間服務使用將受到限制')).toBe('正在進行維護');
+    expect(findMaintenancePhrase('We are currently performing server maintenance ...')).toBe('currently performing maintenance');
+    expect(findMaintenancePhrase('점검 중에는 서비스 이용이 제한되오니')).toBe('점검중');
+    expect(findMaintenancePhrase('メンテナンス中は')).toBe('メンテナンス中');
+  });
+  test('공백이 끼거나 대소문자가 달라도 FAIL', () => {
     expect(judgeMaintenance(200, 'We are currently Under   Maintenance.').result).toBe('FAIL');
     expect(judgeMaintenance(200, 'ただいまメンテナンス 中です').result).toBe('FAIL');
     expect(judgeMaintenance(200, '系統 維護 中，請稍後再試').result).toBe('FAIL');
+  });
+  test('점검 상태가 아닌 문장은 PASS — 도구 설명·완료 공지·중요/중심·약관·도구명', () => {
+    for (const t of [
+      '이 도구는 PC 시스템 점검과 최적화를 돕습니다',
+      '[공지] 12월 서비스 점검 안내 (완료)',
+      '파일 점검 중요 안내',
+      '정기 점검 중심의 관리',
+      'We may perform scheduled maintenance from time to time.',
+      '系統維護工具',
+    ]) {
+      expect(findMaintenancePhrase(t), t).toBeNull();
+      expect(judgeMaintenance(200, t).result, t).toBe('PASS');
+    }
+  });
+  test("'서버 점검 안내'는 FAIL, 끝난 점검 공지 '(완료)'는 PASS", () => {
+    expect(judgeMaintenance(200, '서버 점검 안내').result).toBe('FAIL');
+    expect(judgeMaintenance(200, '[공지] 12월 서버 점검 안내 (완료)').result).toBe('PASS');
+    expect(judgeMaintenance(200, '[공지] 12월 서비스 점검 안내 (완료)').result).toBe('PASS');
+  });
+  test("'중' 뒤 조사·어미는 점검 상태로 본다 — 중입니다·중에는·중인", () => {
+    for (const t of ['점검중입니다', '점검 중에는 이용이 제한됩니다', '현재 점검 중인 서비스', '점검 중.']) {
+      expect(findMaintenancePhrase(t), t).toBe('점검중');
+    }
   });
   test('영문은 단어 경계를 지킨다 — maintenance 단독·다른 단어 속은 PASS', () => {
     expect(findMaintenancePhrase('Low maintenance file manager')).toBeNull();
@@ -1143,10 +1194,37 @@ test.describe('링크 내부/외부 판정', () => {
     expect(isInternalLink('https://ezlab.im.evil.com/ko')).toBe(false);
     expect(isInternalLink('https://notezdown.kr/')).toBe(false);
   });
+  test('http://ezlab.im 링크도 내부', () => {
+    expect(isInternalLink('http://ezlab.im/ko')).toBe(true);
+    expect(isInternalLink('http://ezlab.im')).toBe(true);
+    expect(isDownloadFileUrl('http://ezlab.im/ko')).toBe(false);
+  });
+  test('쿼리·해시가 붙은 자사 바이너리 링크는 다운로드 파일로 걸러진다', () => {
+    const u = 'https://download.ezlab.im/ezcapture/EzCaptureSetup.exe?v=1';
+    expect(isInternalLink(u)).toBe(true); // 내부 링크지만
+    expect(isDownloadFileUrl(u)).toBe(true); // 크롤이 본문을 읽지 않고 건너뛴다
+    expect(isDownloadFileUrl('https://ezdown.kr/files/app.APK#latest')).toBe(true);
+    expect(isDownloadFileUrl('/dl/setup.msi?token=abc', 'https://ezlab.im/ko')).toBe(true);
+    expect(isDownloadFileUrl('https://ezlab.im/ko/tool/ezzip')).toBe(false);
+    expect(isDownloadFileUrl('https://ezlab.im/ko/search?q=setup.exe')).toBe(false); // 쿼리 속 확장자는 아니다
+  });
   test('크롤 내부 판정과 자사 판정(OWN_HOST_RE)이 같은 기준', () => {
     for (const u of ['https://ezdown.kr/', 'https://www.ezlab.im/', 'https://abr.ge/x', 'https://api.ezlab.im/v1']) {
       expect(isInternalLink(u)).toBe(OWN_HOST_RE.test(new URL(u).hostname));
       expect(isInternalLink(u)).toBe(isOwnHost(u));
     }
+  });
+});
+
+// ── STEP5-1 도구 수집 커버리지 — 점검 언어 분리 ─────────────────────
+// STEP5 가 점검 판정으로 조기 종료한 언어는 이미 점검 FAIL 이 있다. 수집 누락 WARN 을 겹쳐 매기지 않는다.
+test.describe('도구 수집 커버리지 — 점검 언어', () => {
+  test('메인이 점검 페이지였던 언어는 누락이 아니라 점검으로 분리', () => {
+    expect(toolCollectionGaps(['ko', 'en', 'jp', 'tw'], new Set(['ko', 'jp']), new Set(['en'])))
+      .toEqual({ missing: ['tw'], maintenance: ['en'] });
+  });
+  test('점검 언어라도 도구 URL 을 수집했으면 어느 쪽에도 넣지 않는다', () => {
+    expect(toolCollectionGaps(['ko', 'en'], new Set(['ko', 'en']), new Set(['en'])))
+      .toEqual({ missing: [], maintenance: [] });
   });
 });

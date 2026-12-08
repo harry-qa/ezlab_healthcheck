@@ -20,40 +20,76 @@ export const isInternalLink = (url: string, base?: string): boolean => {
   try { return isOwnHost(new URL(url, base).href); } catch { return false; }
 };
 
-// ── 점검(maintenance) 페이지 감지 ───────────────────────────────
-// 점검 페이지에서만 나타나는 문구로 한정한다. 일반 오류 문구("일시적인 오류" 등)는 정상 페이지 번들에도
-// 실려 오므로 넣지 않는다. 사이트 언어 체계(ko/en/jp/tw)를 모두 보되, 점검 페이지는 언어 경로와
-// 상관없이 한 언어로만 나올 수 있어 페이지 언어와 무관하게 전체 문구를 검사한다.
-export const MAINTENANCE_PHRASES: Record<'ko' | 'en' | 'jp' | 'tw', string[]> = {
-  ko: ['점검중', '서비스 준비중', '서비스 점검', '시스템 점검'],
-  en: ['under maintenance', 'down for maintenance', 'scheduled maintenance', 'maintenance in progress'],
-  jp: ['メンテナンス中', 'システムメンテナンス', 'サービス準備中'],
-  tw: ['維護中', '系統維護', '服務準備中', '维护中', '系统维护'],
+/**
+ * 크롤이 본문을 읽지 않고 건너뛸 다운로드 파일 링크인지. 확장자는 경로(pathname)에서만 본다 —
+ * 예전엔 href 끝만 봐서 'download.ezlab.im/.../setup.exe?v=1' 처럼 쿼리·해시가 붙으면 못 걸렀고,
+ * 자사 호스트가 내부 링크가 된 뒤로는 바이너리 본문 전체를 text()로 읽게 됐다.
+ */
+const DOWNLOAD_EXT_RE = /\.(exe|apk|zip|dmg|msi|pkg)$/i;
+export const isDownloadFileUrl = (url: string, base?: string): boolean => {
+  try { return DOWNLOAD_EXT_RE.test(new URL(url, base).pathname); }
+  catch { return DOWNLOAD_EXT_RE.test(url.split(/[?#]/)[0]); }
 };
 
+// ── 점검(maintenance) 페이지 감지 ───────────────────────────────
+// '점검 상태'를 뜻하는 문구로만 좁힌다. 예전엔 '서비스 점검'·'시스템 점검'·'scheduled maintenance'·'系統維護'
+// 처럼 명사구만 봐서 공지 제목('[공지] 12월 서비스 점검 안내 (완료)')이나 도구 설명('PC 시스템 점검과 최적화',
+// '系統維護工具')이 FAIL 났고, 반대로 실제 en·tw 점검 페이지 문구는 목록에 없어 놓쳤다.
+// 기준 문구는 사이트 i18n 번들의 maintenance.title / description 이다(2026-12 확인):
+//   ko: "서버 점검 안내 / ... 점검 중에는 서비스 이용이 제한되오니"
+//   en: "Server Maintenance / We are currently performing server maintenance ..."
+//   jp: "サーバーメンテナンスのお知らせ / ... メンテナンス中は..."
+//   tw: "伺服器維護公告 / 我們正在進行伺服器維護。維護期間服務使用將受到限制"
+// 일반 오류 문구("일시적인 오류" 등)는 정상 페이지 번들에도 실려 오므로 넣지 않는다. 점검 페이지는 언어 경로와
+// 상관없이 한 언어로만 나올 수 있어 페이지 언어와 무관하게 전체 패턴을 검사한다.
+
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const isAsciiWord = (s: string) => /^[\x00-\x7f]+$/.test(s);
-
+/** 한중일 문구 — 글자 사이 어디든 공백이 끼어도 맞춘다('점검중'↔'점검 중', '系統 維護 中'). */
+const sp = (s: string) => [...s.replace(/\s+/g, '')].map(escapeRe).join('\\s*');
+/** 영문 문구 — 단어 사이 공백 개수 무시, 단어 경계 유지(다른 단어 속 'maintenance' 는 안 잡는다). */
+const en = (s: string) => `\\b${s.trim().split(/\s+/).map(escapeRe).join('\\s+')}\\b`;
 /**
- * 문구 → 정규식. 단어 사이 공백 유무·개수를 허용한다('점검중'↔'점검 중', 'under  maintenance').
- * 한중일 문구는 글자 사이 어디든 공백이 끼어도 맞추고, 영문은 단어 경계를 지켜 'maintenance' 가
- * 다른 단어 속에 묻힌 경우는 잡지 않는다.
+ * 한국어 '중' 뒤 경계 — '점검 중입니다'·'점검 중에는'·'점검 중인' 처럼 조사·어미가 붙는 경우만 상태로 본다.
+ * '중요'·'중심'처럼 '중'으로 시작하는 다른 낱말이면 점검 상태가 아니다.
  */
-function phraseRegExp(phrase: string): RegExp {
-  const words = phrase.trim().split(/\s+/);
-  const parts = words.map(w => (isAsciiWord(w) ? escapeRe(w) : [...w].map(escapeRe).join('\\s*')));
-  let src = parts[0];
-  for (let i = 1; i < parts.length; i++) {
-    src += isAsciiWord(words[i - 1]) && isAsciiWord(words[i]) ? '\\s+' : '\\s*';
-    src += parts[i];
-  }
-  if (isAsciiWord(phrase)) src = `\\b${src}\\b`;
-  return new RegExp(src, 'i');
-}
+const KO_JUNG_END = '(?=$|[^가-힣]|입|이|에|인|일|임|으|였)';
+/** 공지 제목 뒤의 '(완료)' — 이미 끝난 점검의 안내 글이다. */
+const DONE_TAIL = '(?!\\s*[(\\[（【]?\\s*(?:완료|完了|完成|已完成|done|completed?))';
 
-const MAINTENANCE_RES: { phrase: string; re: RegExp }[] = Object.values(MAINTENANCE_PHRASES)
+export const MAINTENANCE_PATTERNS: Record<'ko' | 'en' | 'jp' | 'tw', { label: string; source: string }[]> = {
+  ko: [
+    { label: '점검중',        source: sp('점검중') + KO_JUNG_END },
+    { label: '점검을 진행',   source: sp('점검을진행') },
+    { label: '서버 점검 안내', source: sp('서버점검안내') + DONE_TAIL },
+    { label: '서비스 준비중', source: sp('서비스준비중') + KO_JUNG_END },
+  ],
+  en: [
+    { label: 'under maintenance',       source: en('under maintenance') },
+    { label: 'down for maintenance',    source: en('down for maintenance') },
+    { label: 'maintenance in progress', source: en('maintenance in progress') },
+    // "We are currently performing server maintenance" — 'may perform scheduled maintenance' 같은 약관 문장은 제외
+    { label: 'currently performing maintenance',
+      source: '\\b(?:currently|now)\\s+(?:performing|undergoing|carrying\\s+out)\\s+(?:(?:server|system|scheduled|site)\\s+)?maintenance\\b' },
+  ],
+  jp: [
+    { label: 'メンテナンス中',                 source: sp('メンテナンス中') + '(?!\\s*心)' },
+    { label: 'サーバーメンテナンスのお知らせ', source: sp('サーバーメンテナンスのお知らせ') + DONE_TAIL },
+    { label: 'メンテナンスを実施',             source: sp('メンテナンスを') + '(?:' + sp('実施') + '|' + sp('行') + ')\\s*(?:' + sp('して') + '|' + sp('って') + '|' + sp('中') + ')' },
+    { label: 'サービス準備中',                 source: sp('サービス準備中') },
+  ],
+  tw: [
+    { label: '維護中',         source: '(?:' + sp('維護中') + '|' + sp('维护中') + ')(?!\\s*心)' },
+    { label: '伺服器維護公告', source: '(?:' + ['伺服器維護公告', '伺服器維護通知', '服务器维护公告', '服务器维护通知'].map(sp).join('|') + ')' + DONE_TAIL },
+    { label: '正在進行維護',
+      source: '(?:' + sp('正在進行') + '\\s*(?:' + sp('伺服器') + '|' + sp('系統') + ')?\\s*' + sp('維護')
+            + '|' + sp('正在进行') + '\\s*(?:' + sp('服务器') + '|' + sp('系统') + ')?\\s*' + sp('维护') + ')' },
+    { label: '服務準備中',     source: '(?:' + sp('服務準備中') + '|' + sp('服务准备中') + ')' },
+  ],
+};
+
+const MAINTENANCE_RES: { phrase: string; re: RegExp }[] = Object.values(MAINTENANCE_PATTERNS)
   .flat()
-  .map(phrase => ({ phrase, re: phraseRegExp(phrase) }));
+  .map(({ label, source }) => ({ phrase: label, re: new RegExp(source, 'i') }));
 
 /** 보이는 텍스트에서 점검 문구를 찾는다. 없으면 null. */
 export function findMaintenancePhrase(visibleText: string): string | null {
@@ -85,4 +121,19 @@ export function judgeMaintenance(status: number, visibleText: string): { result:
   if (status !== 200) return { result: 'PASS', phrase: null };
   const phrase = findMaintenancePhrase(visibleText);
   return { result: phrase ? 'FAIL' : 'PASS', phrase };
+}
+
+/**
+ * STEP5-1 도구 URL 수집 커버리지 — 메인이 점검 페이지였던 언어는 '수집 누락(WARN)'이 아니라
+ * '점검으로 수집 불가'로 따로 센다. 그 언어는 STEP5 가 이미 점검 FAIL 을 남겼으므로 같은 원인으로
+ * 경고를 한 번 더 매기지 않는다.
+ */
+export function toolCollectionGaps(
+  languages: readonly string[], foundLangs: ReadonlySet<string>, maintenanceLangs: ReadonlySet<string>,
+): { missing: string[]; maintenance: string[] } {
+  const notFound = languages.filter(l => !foundLangs.has(l));
+  return {
+    missing: notFound.filter(l => !maintenanceLangs.has(l)),
+    maintenance: notFound.filter(l => maintenanceLangs.has(l)),
+  };
 }
