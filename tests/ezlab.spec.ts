@@ -16,6 +16,14 @@ import {
   attributeReadFailureImpact,
   readLocatorAttribute,
 } from './locator-guard';
+import {
+  isOwnHost,
+  isInternalLink,
+  isDownloadFileUrl,
+  judgeMaintenance,
+  toolCollectionGaps,
+  visibleTextFromHtml,
+} from './judgment-rules';
 
 const SCREENSHOT_DIR = 'test-results/screenshots';
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
@@ -129,10 +137,9 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   const baseUrl = 'https://ezlab.im';
 
   // ── 자사 도메인 판별 ────────────────────────────────────────────
-  // 헬스체크 식별 헤더·비콘 차단·장애 점수 반영 여부가 모두 이 기준을 쓴다.
+  // OWN_HOST_RE / isOwnHost 는 judgment-rules.ts 에 있다(판정 테스트와 같은 함수를 쓰기 위함).
+  // 헬스체크 식별 헤더·비콘 차단·장애 점수 반영·크롤 내부 링크 판정이 모두 이 기준을 쓴다.
   // 제3자 도메인에는 식별 헤더를 보내지 않는다(우리 CI 존재를 남의 서버 로그에 남기지 않기 위함).
-  const OWN_HOST_RE = /^(([a-z0-9-]+\.)*ezlab\.im|([a-z0-9-]+\.)*ezdown\.kr)$/i;
-  const isOwnHost = (u: string) => { try { return OWN_HOST_RE.test(new URL(u).hostname); } catch { return false; } };
 
   // ── 헬스체크 요청 식별 ──────────────────────────────────────────
   // 서버 로그·APM에서 실사용자 트래픽과 헬스체크를 분리할 수 있게 한다.
@@ -189,11 +196,9 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   //                 여기까지 온 ERR_FAILED 는 실제 실패로 본다(미탐 방지).
   // 차단 목록이 아니라 허용 목록으로 둔다 — 모르는 오류를 장애로 올리지 않기 위함.
   const REAL_NET_FAILURE_RE = /ERR_(FAILED|NAME_NOT_RESOLVED|CONNECTION_[A-Z_]+|TIMED_OUT|ADDRESS_UNREACHABLE|INTERNET_DISCONNECTED|CERT_[A-Z_]+|SSL_[A-Z_]+|EMPTY_RESPONSE|CONTENT_LENGTH_MISMATCH)/i;
-  // 200 응답 '원문(res.text())'에서 잡아내는 실제 점검/장애 페이지 신호만 유지.
+  // 점검(maintenance) 페이지 문구는 judgment-rules.ts 의 MAINTENANCE_PATTERNS(ko/en/jp/tw)에 있다.
   // 주의: Next.js는 i18n 에러 템플릿("일시적인 오류가 발생했습니다" 등)을 정상 페이지
-  // 번들에도 실어 보내므로, 일반 오류 문구를 키워드로 넣으면 전 페이지가 오탐 FAIL 난다.
-  // → 점검 페이지에서만 나타나는 문구로 한정. (404/500은 HTTP status 검사에서 이미 처리)
-  const errorKeywords = ['점검중', '서비스 준비중'];
+  // 번들에도 실어 보내므로, 일반 오류 문구를 넣으면 전 페이지가 오탐 FAIL 난다 → 점검 문구로 한정.
   const languages = ['ko', 'en', 'jp', 'tw'];
   const visitedUrls = new Set<string>();
   // 내부 링크가 200 으로 끝난 리다이렉트의 도착 주소(checkUrl 이 채운다). 크롤이 '이미 훑은 페이지로
@@ -260,6 +265,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // STEP5(메인 페이지 방문)에서 수집한 도구 URL — STEP4가 크롤에 의존하지 않게 하는 근거.
   // 크롤이 나중에 추가로 발견하면 그건 STEP5가 놓친 것이므로 커버리지 누락으로 기록한다.
   const toolUrlsFromMain = new Set<string>();
+  // STEP5 에서 메인이 점검 페이지로 나온 언어 — STEP5-1 이 '도구 수집 누락' WARN 을 겹쳐 매기지 않게 한다.
+  const maintenanceMainLangs = new Set<string>();
   const TOOL_URL_RE = /\/(ko|en|jp|tw)\/tool\/[^/?#]+\/?($|[?#])/;
 
   // 변경 전후 비교용 계측
@@ -316,7 +323,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     if (r.status === 404 && isOwnHost(r.url) && r.responseTime >= VERY_SLOW_MS) return 'HTTP_404_SLOW';
     if (r.status === 404) return 'HTTP_404';
     if (r.status >= 400)  return 'HTTP_4XX';
-    if (/누락 키워드|콘텐츠 이상|렌더 실패/.test(r.symptom)) return 'CONTENT';
+    if (/누락 키워드|콘텐츠 이상|점검 페이지|렌더 실패/.test(r.symptom)) return 'CONTENT';
     if (/미감지/.test(r.symptom))                          return 'UI_MISSING';
     if (/이미지/.test(r.type))                             return 'IMAGE';
     return 'OTHER';
@@ -771,14 +778,11 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
       // 있으면 이지랩 장애로 오탐 + Slack·이슈까지 울렸다 → 내부일 때만 검사해 외부=WARN 정책을 지킨다.
       if (status === 200 && isInternal) {
         // 원문 그대로 스캔하면 인라인 <script>/<style>에 실린 i18n JSON 번들(점검 문구 포함)까지
-        // 걸려 정상 페이지가 전량 오탐 FAIL 날 수 있다(STEP5/8은 innerText만 봄). 스크립트·스타일
-        // 블록을 걷어내 '실제 렌더될 마크업'에 가깝게 만든 뒤 검사한다.
-        const body = (await res.text())
-          .replace(/<script[\s\S]*?<\/script>/gi, '')
-          .replace(/<style[\s\S]*?<\/style>/gi, '')
-          .toLowerCase();
-        const found = errorKeywords.find(kw => body.includes(kw.toLowerCase()));
-        if (found) contentIssue = `콘텐츠 이상: "${found}" 감지`;
+        // 걸려 정상 페이지가 전량 오탐 FAIL 날 수 있다. 스크립트·스타일·태그를 걷어낸 '보이는 텍스트'
+        // 근사치로 검사한다. (렌더하는 STEP4·5·7·8은 checkMaintenancePage 가 innerText로 따로 본다 —
+        // 그 페이지들은 visitedUrls에 먼저 들어가 여기까지 오지 않는다)
+        const m = judgeMaintenance(status, visibleTextFromHtml(await res.text()));
+        if (m.phrase) contentIssue = `점검 페이지 노출: "${m.phrase}" 감지`;
       }
 
       const isSlow = responseTime > SLOW_MS;
@@ -852,6 +856,30 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
         await recordIssue({ step: 'UI/링크', type: '외부링크', lang, url: cleanUrl, status: 0, responseTime: 0, symptom: '외부 링크 접속 불가 / 타임아웃', timestamp: ts, severity: 'INFO' });
       }
     }
+  }
+
+  /**
+   * 렌더된 현재 페이지에 점검(maintenance) 문구가 보이면 FAIL 로 기록하고 true 를 돌려준다.
+   * STEP3 checkUrl 의 SSR 원문 검사는 visitedUrls 로 중복을 거르기 때문에, STEP1·4·8 이 먼저 넣은
+   * 메인·도구·이지다운 페이지는 한 번도 검사되지 않았다 → 렌더하는 STEP4·5·7·8 에서 visitedUrls 와
+   * 무관하게 직접 본다. innerText 는 보이는 텍스트만 주므로 <script> 안의 i18n 번들 문구는 걸리지 않는다.
+   */
+  async function checkMaintenancePage(
+    step: string, type: string, lang: string, url: string, responseTime: number, bodyText?: string,
+  ): Promise<boolean> {
+    let text = bodyText;
+    if (text === undefined) {
+      try { text = await page.locator('body').innerText({ timeout: 5000 }); } catch { return false; }
+    }
+    const m = judgeMaintenance(200, text);
+    if (m.result !== 'FAIL') return false;
+    failCount++;
+    const ts = kstNow();
+    const symptom = `점검 페이지 노출: "${m.phrase}" 감지 (HTTP 200)`;
+    console.log(`[FAIL][${type}][${lang}] ${symptom} ${url} @ ${ts}`);
+    await recordIssue({ step, type, lang, url, status: 200, responseTime, symptom, timestamp: ts }, { visual: true, label: `실패_점검페이지_${type}_${lang}` });
+    expect.soft(m.phrase, `[${type}][${lang}] ${symptom} → ${url}`).toBeNull();
+    return true;
   }
 
   // ══════════════════════════════════════════════════════════════════
@@ -1364,6 +1392,22 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // ══════════════════════════════════════════════════════════════════
   // STEP 5: 언어별 핵심 콘텐츠 무결성 확인 (신규)
   // ══════════════════════════════════════════════════════════════════
+  /** 현재 페이지 DOM 에서 도구 페이지 URL 을 모은다(추가 렌더 없음). 새로 더한 개수가 아니라 발견한 개수를 돌려준다. */
+  async function collectToolUrlsFromPage(): Promise<number> {
+    const toolHrefs = await page.locator('a[href]').evaluateAll(
+      els => els.map(e => (e as HTMLAnchorElement).href).filter(Boolean),
+    ).catch(() => [] as string[]);
+    let n = 0;
+    for (const href of toolHrefs) {
+      if (!href.startsWith(baseUrl) || !TOOL_URL_RE.test(href)) continue;
+      const tool = href.split('?')[0];
+      toolUrlsFromMain.add(tool);
+      discoveredToolUrls.add(tool);
+      n++;
+    }
+    return n;
+  }
+
   stepMark('STEP 5');
   await test.step('STEP 5 · 언어별 메인 페이지 통합 점검 (콘텐츠 + 이미지)', async () => {
     for (const lang of languages) {
@@ -1459,6 +1503,19 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
           ).catch(() => { /* 최종 판정은 아래 키워드 검사에 맡긴다 */ });
 
           const bodyText = await page.locator('body').innerText();
+          // 점검 페이지면 키워드 누락·이미지 판정은 의미가 없다(같은 원인으로 FAIL이 겹친다) → 판정은 여기서 끝낸다.
+          // 단, 도구 URL·영상 수집은 그대로 한다(점검 안내가 배너뿐이면 링크가 살아 있고, STEP4·영상 점검이
+          // 이 언어를 조용히 잃지 않게). 진입 중 관측된 이미지 실패는 점검이 원인이므로 버린다 — 남겨 두면
+          // finally 가 STEP6 이미지 경고로 반영해 점검 FAIL 과 겹친다. 수집 0건은 STEP5-1 이
+          // maintenanceMainLangs 로 '점검으로 수집 불가'(INFO)로 따로 표시한다.
+          if (await checkMaintenancePage('STEP5·콘텐츠', '콘텐츠', lang, targetUrl, nav.responseTime, bodyText)) {
+            maintenanceMainLangs.add(lang);
+            netFailures.length = 0;
+            await collectVideoRefs(lang, targetUrl);
+            const n = await collectToolUrlsFromPage();
+            console.log(`[INFO][콘텐츠][${lang}] 점검 페이지 — 키워드·이미지 판정 생략, 도구 URL ${n}건 수집`);
+            return;
+          }
           const keywords = contentKeywords[lang] ?? [];
           const missingKeywords = keywords.filter(k => !bodyText.toLowerCase().includes(k.toLowerCase()));
 
@@ -1549,15 +1606,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
           // 도구 페이지 URL 수집 — 추가 렌더 없이 이 방문의 DOM에서 그대로 뽑는다.
           // 예전엔 STEP3 크롤이 채워서 STEP4가 크롤 완주에 묶여 있었다. 크롤이 잘리면
           // 다운로드 점검이 통째로 날아가므로, 핵심 검사를 크롤보다 앞에 둘 수 있게 여기서 모은다.
-          const toolHrefs = await page.locator('a[href]').evaluateAll(
-            els => els.map(e => (e as HTMLAnchorElement).href).filter(Boolean),
-          );
-          for (const href of toolHrefs) {
-            if (!href.startsWith(baseUrl) || !TOOL_URL_RE.test(href)) continue;
-            const tool = href.split('?')[0];
-            toolUrlsFromMain.add(tool);
-            discoveredToolUrls.add(tool);
-          }
+          await collectToolUrlsFromPage();
 
           // 3층: DOM <img src> — 네트워크로 요청되지 않은 지연 로딩 이미지 보완.
           const images = await page.locator('img').all();
@@ -1663,9 +1712,16 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
       if (m) found.add(m[1]);
     }
     step4Stats.languagesFound = [...found].sort();
-    step4Stats.languagesMissing = languages.filter(l => !found.has(l));
+    // 메인이 점검 페이지였던 언어는 STEP5 가 이미 FAIL 을 남겼다 → 누락 WARN 대상에서 빼고 INFO 로만 남긴다.
+    const gaps = toolCollectionGaps(languages, found, maintenanceMainLangs);
+    step4Stats.languagesMissing = gaps.missing;
+    if (gaps.maintenance.length > 0) {
+      console.log(`[INFO][도구수집] 메인이 점검 페이지라 도구 URL 수집 불가: ${gaps.maintenance.join(', ')} (STEP5 점검 FAIL 로 집계됨)`);
+    }
 
-    if (toolUrlsFromMain.size === 0) {
+    if (toolUrlsFromMain.size === 0 && gaps.missing.length === 0) {
+      console.log('[INFO][도구수집] 모든 언어의 메인이 점검 페이지 — 도구 URL 수집 0건 (STEP5 점검 FAIL 로 집계됨)');
+    } else if (toolUrlsFromMain.size === 0) {
       warnCount++;
       truncatedSteps.add('STEP5·도구수집');
       const ts = kstNow();
@@ -1788,6 +1844,10 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
             intermittentRecoveries.push({ step: 'STEP7·로그인폼', type: '로그인', lang, url: loginUrl, status: 200, responseTime: nav.responseTime, symptom: `간헐 실패 후 회복 (${nav.attempts}회 시도)${detail}`, timestamp: ts, severity: 'INFO' });
           }
 
+          // 점검 페이지면 버튼 누락 WARN 대신 FAIL 하나로 확정한다.
+          await page.waitForFunction(() => (document.body?.innerText.trim().length ?? 0) > 0, undefined, { timeout: 5000 }).catch(() => {});
+          if (await checkMaintenancePage('STEP7·로그인폼', '로그인', lang, loginUrl, nav.responseTime)) return;
+
           const missing: string[] = [];
           for (const btn of buttons) {
             // 버튼이 <button>/<a>가 아니라 [role=button]·btn-class <div>로 렌더되거나,
@@ -1888,6 +1948,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
 
           const title    = (await page.title()) || '';
           const bodyText = await page.locator('body').innerText();
+          if (await checkMaintenancePage('STEP8·이지다운', '이지다운', lang, url, nav.responseTime, bodyText)) return;
           const rendered = /ezdown|이지다운/i.test(title) && bodyText.trim().length > MIN_BODY_LEN;
 
           if (!rendered) {
@@ -2259,6 +2320,20 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
           // 페이지 생존(status) 검사는 그대로 두고, 버튼 검사만 건너뛴다.
           const mobilePolicy = mobileOnly(target.url);
           let hasDownloadLink = false;
+          if (status === 200) {
+            // 도구 페이지 본문이 렌더될 때까지 잠깐 기다린 뒤 점검 문구를 본다. 점검 페이지면 버튼 판정은 생략.
+            // 본문이 200자를 넘거나, 짧은 페이지(점검 안내 등)라도 길이가 1초간 그대로면 렌더가 끝난 것으로 본다 —
+            // 예전엔 200자 미만 페이지에서 8초를 매번 다 썼다.
+            await page.waitForFunction((min) => {
+              const n = document.body?.innerText.trim().length ?? 0;
+              if (n > min) return true;
+              const w = window as unknown as { __hcLen?: number; __hcAt?: number };
+              const now = Date.now();
+              if (w.__hcLen !== n) { w.__hcLen = n; w.__hcAt = now; return false; }
+              return n > 0 && now - (w.__hcAt ?? now) >= 1000;
+            }, 200, { timeout: 8000, polling: 200 }).catch(() => {});
+            if (await checkMaintenancePage('STEP4·다운로드', '다운로드', tlang, target.url, responseTime)) return;
+          }
           if (status === 200) await collectVideoRefs(tlang, target.url);
           if (status === 200 && !mobilePolicy) {
             // 상단 메뉴(nav)에도 '다운로드' 버튼이 2개 있다(2026-11-24 실측, 전 도구 페이지 공통). 이걸 세면
@@ -2536,7 +2611,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
               // 페이지 진입 시점 체크만으론 못 멈추므로 여기서 끊는다.
               if (outOfBudget()) { crawlTruncated = true; break; }
               if (!rawUrl || rawUrl.startsWith('#') || rawUrl.startsWith('javascript:') || rawUrl.startsWith('mailto:')) continue;
-              if (/\.(exe|apk|zip|dmg|msi|pkg)$/i.test(rawUrl)) continue; // 다운로드 파일 스킵
+              // 다운로드 파일 스킵 — 확장자는 쿼리·해시를 뗀 경로로 판정한다('setup.exe?v=1' 도 거른다).
+              if (isDownloadFileUrl(rawUrl, pageUrl)) continue;
 
               // 현재 페이지 기준으로 상대경로를 정확히 해석 — 루트 기준 강제 결합 시
               // href="sub/page" 류가 잘못된 URL이 되어 404 오탐이 날 수 있다.
@@ -2545,11 +2621,14 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
               parsed.hash = ''; // #fragment만 다른 동일 페이지 중복 점검 방지
               const url = parsed.href;
 
-              const isInternal = parsed.origin === baseUrl;
+              // 내부/외부 판정은 자사 도메인 기준(isOwnHost)으로 통일 — ezdown.kr·www.ezlab.im 링크가
+              // 외부(INFO)로 빠져 장애가 스코어에 안 잡히던 문제. 하위 페이지 재귀·도구 수집은 지금처럼
+              // 크롤 진입점과 같은 오리진(ezlab.im)만 한다(이지다운은 STEP8 담당, 크롤 예산 보호).
+              const isInternal = isInternalLink(url);
               await checkUrl('UI', lang, url, isInternal);
               crawlStats.linksChecked++;
 
-              if (isInternal) {
+              if (isInternal && parsed.origin === baseUrl) {
                 if (depth < 1) internalToFollow.push(url);
                 if (url.includes('/term/')) termPagesFound.add(url.split('?')[0]);
                 // trailing slash·쿼리·해시가 붙은 tool 링크도 STEP4 대상에 포함 —
