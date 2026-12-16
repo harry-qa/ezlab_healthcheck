@@ -708,6 +708,50 @@ test.describe('제품 배포 플랫폼 정책', () => {
   });
 });
 
+// 출시 전 제품: 메인 링크만 선배포돼 도구 페이지가 아직 404 인 경우 (ezlab.spec.ts 의 PRE_RELEASE_PRODUCTS).
+// 404 일 때만, 그리고 예외 기한(until, 한국 날짜) 안에서만 SKIP 이다. 그 밖은 기존 판정 그대로.
+test.describe('출시 전 제품 정책', () => {
+  const PRE_RELEASE = [
+    { pattern: /\/tool\/ezreader\/?(?:[?#]|$)/i, product: '이지리더', until: '2026-12-30' },
+  ];
+  const preReleaseOf = (url: string, status: number, today: string) => (status === 404
+    ? PRE_RELEASE.find(p => p.pattern.test(url) && today <= p.until)
+    : undefined);
+  /** 도구 페이지 응답 등급 (STEP4 페이지 생존 · STEP3 링크) */
+  const gradePage = (url: string, status: number, today: string): 'PASS' | 'FAIL' | 'SKIP' => {
+    if (status === 200) return 'PASS';
+    return preReleaseOf(url, status, today) ? 'SKIP' : 'FAIL';
+  };
+  const P = 'https://ezlab.im';
+
+  test('기한 안의 출시 전 제품 404 → FAIL 아님, 정책 SKIP (4개 언어 · 언어 없는 링크)', () => {
+    for (const u of [`${P}/ko/tool/ezreader`, `${P}/en/tool/ezreader`, `${P}/jp/tool/ezreader/`, `${P}/tw/tool/ezreader`, `${P}/tool/ezreader`]) {
+      expect(gradePage(u, 404, '2026-12-16')).toBe('SKIP');
+    }
+    expect(gradePage(`${P}/ko/tool/ezreader`, 404, '2026-12-30')).toBe('SKIP'); // 기한 당일까지
+  });
+
+  test('기한이 지나면 예외가 풀려 다시 FAIL', () => {
+    expect(gradePage(`${P}/ko/tool/ezreader`, 404, '2026-12-31')).toBe('FAIL');
+  });
+
+  test('404 가 아닌 실패(5xx·응답 없음·403)는 출시 전 제품이어도 FAIL', () => {
+    expect(gradePage(`${P}/ko/tool/ezreader`, 500, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezreader`, 0, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezreader`, 403, '2026-12-16')).toBe('FAIL');
+  });
+
+  test('출시되어 페이지가 열리면(200) 정상 검사', () => {
+    expect(gradePage(`${P}/ko/tool/ezreader`, 200, '2026-12-16')).toBe('PASS');
+  });
+
+  test('다른 도구 페이지의 404 는 그대로 FAIL — 경로가 비슷해도 예외 아님', () => {
+    expect(gradePage(`${P}/ko/tool/ezcapture`, 404, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezreader-beta`, 404, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezreaderx`, 404, '2026-12-16')).toBe('FAIL');
+  });
+});
+
 // ── 실패 경로 재시도 정책 ──────────────────────────────────────────
 // 본체 shouldRetryStatus / retryDelayMs / retryBudgetOk 와 동일하게 유지할 것.
 // 규칙: 성공·4xx는 즉시 확정, 5xx·응답없음(0)만 점진 백오프(2s→4s)로 재시도.

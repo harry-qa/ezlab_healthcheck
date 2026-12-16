@@ -256,6 +256,23 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     console.log(`[SKIP][${step}][${product}] ${reason} — ${url}`);
   };
 
+  // ── 출시 전 제품 정책 ────────────────────────────────────────────
+  // 웹 화면(메인의 도구 링크)이 제품 출시보다 먼저 배포되면, 링크는 생겼는데 도구 페이지는 아직 404 다.
+  // 헬스체크는 도구 목록을 메인에서 자동 수집하므로 이걸 장애로 잡아 매 런 FAIL·Slack 알림이 났다
+  // (이지리더: 2026-12-15 11:57 부터 45회 연속, 다른 장애 없음).
+  // → 목록의 제품 페이지가 '404' 일 때만 '출시 전 — 검사 대상 아님'(SKIP)으로 남긴다. 5xx·응답 없음은 그대로 FAIL,
+  //   페이지가 열리면(200) 다른 도구와 똑같이 검사한다.
+  // until(한국 날짜)이 지나면 자동으로 예외가 풀려 다시 FAIL 이 된다 — 예외를 잊고 진짜 장애를 가리지 않게 하기 위함.
+  // 출시 일정이 바뀌면 until 을 고치고, 출시되면 항목을 지운다.
+  const PRE_RELEASE_PRODUCTS: { pattern: RegExp; product: string; until: string; reason: string }[] = [
+    { pattern: /\/tool\/ezreader\/?(?:[?#]|$)/i, product: '이지리더', until: '2026-12-30',
+      reason: '출시 전 — 메인 링크만 선배포돼 도구 페이지가 아직 없음 (출시일 미정, 예외 기한 2026-12-30)' },
+  ];
+  const kstToday = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Seoul' }); // YYYY-MM-DD
+  const preReleaseOf = (url: string, status: number) => (status === 404
+    ? PRE_RELEASE_PRODUCTS.find(p => p.pattern.test(url) && kstToday() <= p.until)
+    : undefined);
+
   const discoveredToolUrls = new Set<string>();
   // STEP5(메인 페이지 방문)에서 수집한 도구 URL — STEP4가 크롤에 의존하지 않게 하는 근거.
   // 크롤이 나중에 추가로 발견하면 그건 STEP5가 놓친 것이므로 커버리지 누락으로 기록한다.
@@ -806,7 +823,11 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
       if (!isInternal)  notes.push('외부 링크');
       const noteStr = notes.join(' | ') || '정상';
 
-      if (result === 'FAIL') {
+      // 출시 전 제품의 도구 페이지 링크(404)는 장애가 아니라 정책 SKIP — 위 PRE_RELEASE_PRODUCTS 참고.
+      const preRelease = result === 'FAIL' && isInternal ? preReleaseOf(requestUrl, status) : undefined;
+      if (preRelease) {
+        recordPolicySkip('STEP3·UI링크', preRelease.product, cleanUrl, preRelease.reason);
+      } else if (result === 'FAIL') {
         failCount++;
         const ts = kstNow();
         console.log(`[FAIL][${type}][${lang}] ${status} (${responseTime}ms) ${cleanUrl} @ ${ts}`);
@@ -2274,7 +2295,11 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
             hasDownloadLink = dlLinks > 0 || dlButtons > 0;
           }
 
-          if (status !== 200) {
+          const preRelease = status !== 200 ? preReleaseOf(target.url, status) : undefined;
+          if (preRelease) {
+            // 출시 전 제품 — 도구 페이지가 아직 없는 것은 장애가 아니다(PRE_RELEASE_PRODUCTS). PASS 로도 올리지 않는다.
+            recordPolicySkip('STEP4·다운로드', preRelease.product, target.url, preRelease.reason);
+          } else if (status !== 200) {
             failCount++;
             const ts = kstNow();
             const detail = nav.failureLog.length ? ` · ${nav.failureLog.join(', ')}` : '';
