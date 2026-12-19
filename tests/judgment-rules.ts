@@ -56,11 +56,19 @@ const KO_JUNG_END = '(?=$|[^가-힣]|입|이|에|인|일|임|으|였)';
 /** 공지 제목 뒤의 '(완료)' — 이미 끝난 점검의 안내 글이다. */
 const DONE_TAIL = '(?!\\s*[(\\[（【]?\\s*(?:완료|完了|完成|已完成|done|completed?))';
 
+/**
+ * 공지 제목 앞의 '[완료]' 말머리 — 뒤에 붙는 '(완료)'와 같은 뜻이다('[완료] 서버 점검 안내', '[완료] 12월 서버 점검 안내').
+ * 말머리와 문구 사이에는 같은 줄의 짧은 말(15자 이내)만 허용한다 — 다른 줄·먼 곳의 '[완료]'가 실제 점검 안내를 가리지 않게.
+ * 말머리는 대괄호만 인정한다. 소괄호 '(완료)'는 앞 공지의 꼬리표일 수 있어('… 점검 안내 (완료) 서버 점검 안내'),
+ * 그걸 말머리로 보면 바로 뒤의 진행 중 안내를 놓친다.
+ */
+const DONE_HEAD = '(?<![\\[【]\\s*(?:완료|完了|完成|已完成|done|completed?)\\s*[\\]】][^\\n]{0,15})';
+
 export const MAINTENANCE_PATTERNS: Record<'ko' | 'en' | 'jp' | 'tw', { label: string; source: string }[]> = {
   ko: [
     { label: '점검중',        source: sp('점검중') + KO_JUNG_END },
     { label: '점검을 진행',   source: sp('점검을진행') },
-    { label: '서버 점검 안내', source: sp('서버점검안내') + DONE_TAIL },
+    { label: '서버 점검 안내', source: DONE_HEAD + sp('서버점검안내') + DONE_TAIL },
     { label: '서비스 준비중', source: sp('서비스준비중') + KO_JUNG_END },
   ],
   en: [
@@ -73,13 +81,13 @@ export const MAINTENANCE_PATTERNS: Record<'ko' | 'en' | 'jp' | 'tw', { label: st
   ],
   jp: [
     { label: 'メンテナンス中',                 source: sp('メンテナンス中') + '(?!\\s*心)' },
-    { label: 'サーバーメンテナンスのお知らせ', source: sp('サーバーメンテナンスのお知らせ') + DONE_TAIL },
+    { label: 'サーバーメンテナンスのお知らせ', source: DONE_HEAD + sp('サーバーメンテナンスのお知らせ') + DONE_TAIL },
     { label: 'メンテナンスを実施',             source: sp('メンテナンスを') + '(?:' + sp('実施') + '|' + sp('行') + ')\\s*(?:' + sp('して') + '|' + sp('って') + '|' + sp('中') + ')' },
     { label: 'サービス準備中',                 source: sp('サービス準備中') },
   ],
   tw: [
     { label: '維護中',         source: '(?:' + sp('維護中') + '|' + sp('维护中') + ')(?!\\s*心)' },
-    { label: '伺服器維護公告', source: '(?:' + ['伺服器維護公告', '伺服器維護通知', '服务器维护公告', '服务器维护通知'].map(sp).join('|') + ')' + DONE_TAIL },
+    { label: '伺服器維護公告', source: DONE_HEAD + '(?:' + ['伺服器維護公告', '伺服器維護通知', '服务器维护公告', '服务器维护通知'].map(sp).join('|') + ')' + DONE_TAIL },
     { label: '正在進行維護',
       source: '(?:' + sp('正在進行') + '\\s*(?:' + sp('伺服器') + '|' + sp('系統') + ')?\\s*' + sp('維護')
             + '|' + sp('正在进行') + '\\s*(?:' + sp('服务器') + '|' + sp('系统') + ')?\\s*' + sp('维护') + ')' },
@@ -137,3 +145,11 @@ export function toolCollectionGaps(
     maintenance: notFound.filter(l => maintenanceLangs.has(l)),
   };
 }
+
+/**
+ * requestfailed 의 errorText 가 '페이지 이동·취소로 끊긴 요청'인지. 다음 페이지로 넘어가면 진행 중이던
+ * 요청이 전부 이렇게 끝나므로 장애로 세면 안 된다. 접속 거부·연결 끊김·DNS 실패 등은 false(= 실제 실패).
+ * errorText 가 비어 있으면 원인을 모르므로 취소로 보지 않는다.
+ */
+export const isNavigationAbort = (errorText: string): boolean =>
+  /ERR_ABORTED|NS_BINDING_ABORTED|NS_ERROR_ABORT|\bcancell?ed\b/i.test(errorText ?? '');

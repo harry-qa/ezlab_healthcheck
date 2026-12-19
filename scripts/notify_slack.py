@@ -90,6 +90,15 @@ def _down(s):
     return s in ('FAIL', 'UNKNOWN')
 
 
+def _esc(v):
+    """사이트에서 온 글자(주소·증상·페이지 제목)를 Slack 문법으로 해석되지 않게 한다.
+
+    그대로 넣으면 페이지 제목의 '<!channel>' 이 채널 전체 호출이 되고 '<주소|글자>' 가 가짜 링크가 된다.
+    Slack 이 요구하는 치환은 & < > 세 글자뿐이다. 백틱은 코드 표시를 깨지 않게 작은따옴표로 바꾼다.
+    """
+    return (str(v).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('`', "'"))
+
+
 # 현재까지 이어진 다운(FAIL/UNKNOWN) 스트릭 길이(현재 런 포함) — 복구 알림 판정에 사용
 streak = 0
 if _down(cur):
@@ -201,8 +210,12 @@ link_line = '   ·   '.join(links)
 if is_unknown:
     header = '⚠️ 이지랩 헬스체크 *실행 실패*'
     color  = '#d29922'
-    body   = ('테스트가 완주하지 못해 결과 파일이 생성되지 않았습니다.\n'
-              '(브라우저 크래시 / 전체 타임아웃 / 의존성 설치 실패 가능성)\n'
+    # 점검이 도중에 멈춘 런은 부분 리포트에 멈춘 이유가 남는다 — 있으면 그걸 보여 준다.
+    _reason = str(data.get('abortReason') or '').strip()
+    body   = ((f'점검이 도중에 멈췄습니다 — `{_esc(_reason[:300])}`\n' if _reason else
+               '테스트가 완주하지 못해 결과 파일이 생성되지 않았습니다.\n'
+               '(브라우저 크래시 / 전체 타임아웃 / 의존성 설치 실패 가능성)\n')
+              +
               '이번 런에서는 *사이트 상태가 확인되지 않았습니다* — 실행 로그를 확인해주세요.'
               + (f'\n*{unknown_streak}회 연속* 실행 실패 중입니다.' if unknown_streak > 1 else '')
               + f'\n계속되면 {REPEAT}런({repeat_span(REPEAT)})마다 다시 알립니다.')
@@ -214,13 +227,13 @@ elif is_unstable:
     for i, fr in enumerate(fail_only[:5], 1):
         st  = fr.get('status', 0)
         st_txt = 'timeout' if not st else str(st)
-        lines.append(f"{i}. [{fr.get('type','-')}/{fr.get('lang','-')}] `{st_txt}` {fr.get('url','-')}  — {fr.get('symptom','-')}")
+        lines.append(f"{i}. [{_esc(fr.get('type','-'))}/{_esc(fr.get('lang','-'))}] `{st_txt}` {_esc(fr.get('url','-'))}  — {_esc(fr.get('symptom','-'))}")
     lines.append('간헐 장애는 이 알림 1회만 발송됩니다 — 추이는 대시보드를 확인해주세요.')
     body = '\n'.join(lines)
 elif is_fail:
     header = '🚨 이지랩 헬스체크 *장애 감지*' if is_new_fail else '🚨 이지랩 헬스체크 *장애 지속 중*'
     color  = '#e5534b'
-    types  = ', '.join(sorted({f.get('type', '-') for f in fail_only})) or '-'
+    types  = ', '.join(sorted({_esc(f.get('type', '-')) for f in fail_only})) or '-'
     # 연속 실패 횟수를 항상 본문에 남긴다. 첫 '장애 감지' 알림의 POST가 4회 재시도까지 모두 실패해
     # 유실돼도(이후 런은 '지속 중'만 발송), 이 줄로 '몇 회째 지속'인지가 채널에 남아 시작 시점을 알 수 있다.
     # 지문 이력에는 기록 0건인 런(완전한 PASS)이 키조차 없어서, fp_streak 는 그 사이를 건너뛰고
@@ -233,7 +246,7 @@ elif is_fail:
     for i, fr in enumerate(fail_only[:5], 1):
         st  = fr.get('status', 0)
         st_txt = 'timeout' if not st else str(st)
-        lines.append(f"{i}. [{fr.get('type','-')}/{fr.get('lang','-')}] `{st_txt}` {fr.get('url','-')}  — {fr.get('symptom','-')}")
+        lines.append(f"{i}. [{_esc(fr.get('type','-'))}/{_esc(fr.get('lang','-'))}] `{st_txt}` {_esc(fr.get('url','-'))}  — {_esc(fr.get('symptom','-'))}")
     if len(fail_only) > 5:
         lines.append(f'…외 {len(fail_only) - 5}건')
     if added_fps:

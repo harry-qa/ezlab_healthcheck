@@ -23,6 +23,7 @@ import {
   judgeMaintenance,
   toolCollectionGaps,
   visibleTextFromHtml,
+  isNavigationAbort,
 } from './judgment-rules';
 
 const SCREENSHOT_DIR = 'test-results/screenshots';
@@ -930,6 +931,41 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     await route.continue().catch(() => {});
   });
 
+  // ── 중간에 멈춰도 결과를 남긴다 ─────────────────────────────────
+  // report-status.json 은 맨 끝에서 한 번만 썼다. STEP 도중 잡히지 않은 예외(페이지 컨텍스트 소멸 등)나
+  // 전체 시간 제한에 걸리면 파일이 안 생겨, 이미 찾은 FAIL 까지 사라지고 런이 '실행 실패(UNKNOWN)'로만 남았다.
+  // → STEP 전체를 try 로 감싸, 멈추면 그때까지의 결과를 바로(동기로) 써 둔다. 끝까지 가면 아래 정식 리포트가 덮어쓴다.
+  //   찾은 FAIL 이 있으면 FAIL, 없으면 UNKNOWN(= 사이트 상태 미확인, 예전과 같은 알림 경로)으로 남긴다.
+  let stepsError: unknown = null;
+  let abortReason = '';
+  const writePartialReport = (reason: string) => {
+    try {
+      for (const r of failRecords) r.fingerprint ??= fingerprintOf(r);
+      const fails = failRecords.filter(f => f.severity !== 'WARN' && f.severity !== 'INFO');
+      fs.writeFileSync('report-status.json', JSON.stringify({
+        status: failCount > 0 ? 'FAIL' : 'UNKNOWN',
+        passCount, failCount, warnCount, slowCount, infoCount, serverTimes,
+        coverageComplete: false,
+        skippedSteps: [...truncatedSteps],
+        failFingerprints: [...new Set(fails.map(f => f.fingerprint as string))].sort(),
+        runId: RUN_ID,
+        netPolicy: NET_POLICY_ON ? 'on' : 'off',
+        partial: true,
+        abortReason: reason,
+        durationSec: Math.round((Date.now() - testStartTime) / 1000),
+        certs: certResults,
+        failures: [
+          ...fails,
+          ...failRecords.filter(f => f.severity === 'WARN'),
+          ...failRecords.filter(f => f.severity === 'INFO'),
+        ].slice(0, 20),
+      }));
+    } catch (e) {
+      console.log(`[WARN][리포트] 부분 리포트 기록 실패: ${(e as Error).message.split('\n')[0]}`);
+    }
+  };
+
+  try {
   // ══════════════════════════════════════════════════════════════════
   // STEP 1: 다국어 서버 생존 확인
   // ══════════════════════════════════════════════════════════════════
@@ -1077,8 +1113,29 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
       }
     };
 
+    // 응답 없이 끊긴 자사 API(접속 거부·연결 끊김·DNS 실패)도 판정 대상에 넣는다. 예전엔 'response' 만 봐서
+    // 응답이 아예 안 온 요청은 개수만 세고 지나갔다 — API 서버가 죽어 있어도 이 STEP 은 PASS 였다.
+    //  - GET 만 넣는다: 아래 검증 루프가 GET 은 다시 요청해 확인하므로 단발 끊김은 '간헐 회복'으로 빠진다.
+    //  - 페이지 이동으로 취소된 요청(ERR_ABORTED)과 우리가 끊은 beacon 은 장애가 아니라 뺀다.
+    //  - 같은 주소에 응답 기록이 이미 있으면 그대로 둔다(응답 쪽 판정이 더 구체적이다).
+    const onRequestFailed = (req: import('@playwright/test').Request) => {
+      const rt = req.resourceType();
+      if ((rt !== 'xhr' && rt !== 'fetch') || req.method() !== 'GET') return;
+      if (intentionalAborts.has(req)) return;
+      const fullUrl = req.url();
+      const reqUrl = fullUrl.split('?')[0];
+      if (!reqUrl.startsWith(baseUrl)) return;
+      const errorText = req.failure()?.errorText ?? '';
+      if (isNavigationAbort(errorText)) return;
+      if (apiRecords.some(r => r.url === reqUrl)) return;
+      const time = Date.now() - (requestStartTimes.get(fullUrl) ?? Date.now());
+      apiRecords.push({ url: reqUrl, fetchUrl: fullUrl, method: 'GET', status: 0, time,
+                        note: `응답 없음${errorText ? ` (${errorText})` : ''}` });
+    };
+
     page.on('request', onRequest);
     page.on('response', onResponse);
+    page.on('requestfailed', onRequestFailed);
 
     // ── 순수 관측자 (판정에 영향 없음) ───────────────────────────────
     // 현재 대기(networkidle 8s + 고정 2s)가 API를 자르고 있는지 확인할 근거를 모은다.
@@ -1186,6 +1243,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     // STEP 2 종료 후 리스너 제거 → STEP 3 탐색에 영향 없도록
     page.off('request', onRequest);
     page.off('response', onResponse);
+    page.off('requestfailed', onRequestFailed);
     // 관측자도 여기서만 뗀다 — 언어별로 붙였다 떼면 늦게 도착한 응답이 유실된다.
     currentLang = '';
     page.off('request', observeReq);
@@ -1193,6 +1251,16 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     page.off('requestfailed', observeFail);
     for (const [lang, set] of endpointSet) obsOfLang(lang).endpoints = [...set].sort();
     apiObservation = [...apiObs.values()];
+
+    // 한 건도 못 모았으면 '검증할 게 없어 전부 통과'가 된다 — 평소엔 언어마다 35건 넘게 잡힌다(운영 실측).
+    // 페이지가 안 열렸거나 API 주소가 바뀐 것이므로 WARN 으로 남긴다. 예산 초과로 건너뛴 경우는 예산 쪽이 따로 남긴다.
+    if (apiRecords.length === 0 && !truncatedSteps.has('STEP2·API수집')) {
+      warnCount++;
+      const ts = kstNow();
+      const symptom = 'API 수집 0건 — 자사 API 호출이 한 건도 관측되지 않아 API 검증을 하지 못함';
+      console.log(`[WARN][API] ${symptom} @ ${ts}`);
+      await recordIssue({ step: 'STEP2·API', type: 'API', lang: '-', url: baseUrl, status: 0, responseTime: 0, symptom, timestamp: ts, severity: 'WARN' });
+    }
 
     await test.step(`수집된 API 검증 (총 ${apiRecords.length}건)`, async () => {
       console.log(`[INFO] 총 ${apiRecords.length}개 API 수집 완료`);
@@ -2827,6 +2895,15 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     });
   });
 
+  } catch (e) {
+    stepsError = e;
+    const reason = String((e as Error)?.message ?? e).split('\n')[0].slice(0, 300);
+    abortReason = reason;
+    truncatedSteps.add('점검 중단(예외)');
+    console.log(`[ERROR][중단] 점검이 예외로 멈춤 — 여기까지의 결과로 리포트를 남긴다: ${reason}`);
+    writePartialReport(reason);
+  }
+
   // ══════════════════════════════════════════════════════════════════
   // 최종 요약 + 배지용 JSON 저장
   // ══════════════════════════════════════════════════════════════════
@@ -2842,8 +2919,9 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // 실제 진단 카드가 생성돼, 리포트 내용과 아티팩트가 어긋난다.
   await ensureEvidence();
 
-  const status = failCount > 0 ? 'FAIL' : warnCount > 0 ? 'WARN' : 'PASS';
-  const color = failCount > 0 ? 'red' : warnCount > 0 ? 'yellow' : 'brightgreen';
+  // 예외로 멈춘 런은 FAIL 을 찾았으면 FAIL, 아니면 UNKNOWN — 남은 항목을 못 봤으므로 PASS·WARN 이라 하지 않는다.
+  const status = failCount > 0 ? 'FAIL' : stepsError ? 'UNKNOWN' : warnCount > 0 ? 'WARN' : 'PASS';
+  const color = failCount > 0 ? 'red' : stepsError ? 'lightgrey' : warnCount > 0 ? 'yellow' : 'brightgreen';
   const checkTime = kstNow();
 
   const duration  = Math.round((Date.now() - testStartTime) / 1000);
@@ -3033,6 +3111,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     // 상태(WARN)만으로는 소비 측이 그 구분을 할 수 없어 구조화 필드로 함께 내린다.
     coverageComplete: truncatedSteps.size === 0,
     skippedSteps: [...truncatedSteps],
+    // 예외로 멈춘 런 — 남은 항목을 못 봤다. 소비 측(Slack 실행 실패 알림)이 멈춘 이유를 보여 준다.
+    ...(stepsError ? { partial: true, abortReason } : {}),
     failFingerprints,
     runId: RUN_ID,
     // 변경 전후 요청량 A/B 비교용 계측 — 같은 러너에서 HC_NET_POLICY 를 바꿔 연속 실행해 비교한다.
@@ -3086,4 +3166,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   console.log(`  결과: PASS ${passCount} / FAIL ${failCount} / WARN ${warnCount} / SLOW ${slowCount} / INFO ${infoCount} / TOTAL ${totalCount}`);
   console.log(`  상태: ${status}`);
   console.log(`${'═'.repeat(60)}\n`);
+
+  // 리포트는 남겼지만 런 자체는 실패로 끝낸다 — 예외를 삼키면 실행 로그에서 원인을 찾을 수 없다.
+  if (stepsError) throw stepsError;
 });

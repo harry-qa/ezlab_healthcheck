@@ -43,7 +43,12 @@ jobs:
       - name: 코드 체크아웃
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          # 전체 이력(약 385MB, gh-pages 커밋 수천 개)을 매 런 받지 않는다 — main 최신 커밋만 받고,
+          # gh-pages 는 리포트 단계에서 최신 트리 하나만 따로 받는다(이력 파일 읽기·정리에는 그걸로 충분하다).
+          fetch-depth: 1
+          # 토큰을 .git/config 에 남기지 않는다. 남기면 패키지 설치 스크립트·브라우저 테스트가
+          # 저장소 쓰기 권한 토큰을 읽을 수 있다. 쓰기가 필요한 단계(Pages 배포·정리)에만 토큰을 직접 준다.
+          persist-credentials: false
 
       - name: Node.js 설정
         uses: actions/setup-node@v6
@@ -98,7 +103,18 @@ jobs:
             || echo "::warning title=리포트 없음::playwright-report/ 가 없어 HTML 리포트 없이 진행합니다 (테스트 미완주 가능성)"
           cp report-status.json reports/$DATETIME/status.json 2>/dev/null || echo '{"status":"UNKNOWN","passCount":0,"failCount":0,"warnCount":0,"serverTimes":{}}' > reports/$DATETIME/status.json
 
-          git fetch origin gh-pages 2>/dev/null || true
+          # 얕은 체크아웃이라 gh-pages 는 여기서 받는다(최신 트리만). 못 받으면 아래 이력 파일이 전부 '{}' 로
+          # 떨어져 누적 이력을 빈 값으로 덮어쓰게 되므로, 브랜치가 있는데 못 받은 경우는 여기서 멈춘다
+          # (단계 실패 → 파이프라인 실패 알림). 브랜치가 아직 없는 첫 배포만 빈 값으로 시작한다.
+          if ! git fetch --depth=1 origin '+refs/heads/gh-pages:refs/remotes/origin/gh-pages'; then
+            # ls-remote --exit-code 는 '브랜치가 없다'고 확인됐을 때만 2 를 준다. 그 밖(네트워크 오류 포함)은 전부 중단.
+            rc=0; git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1 || rc=$?
+            if [ "$rc" -ne 2 ]; then
+              echo "::error title=gh-pages 가져오기 실패::이력 파일을 읽지 못해 중단합니다 (빈 이력으로 덮어쓰기 방지)"
+              exit 1
+            fi
+            echo "gh-pages 브랜치 없음 — 빈 이력으로 시작"
+          fi
           git ls-tree --name-only origin/gh-pages 2>/dev/null \
             | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}$' > /tmp/runs.txt || true
           echo "$DATETIME" >> /tmp/runs.txt
@@ -122,8 +138,10 @@ jobs:
           PREV_STATUS=$(python3 -c "import json; d=json.load(open('/tmp/statuses.json')); ks=sorted(d,reverse=True); print(d[ks[0]] if ks else 'NONE')" 2>/dev/null || echo "NONE")
           echo "PREV_STATUS=$PREV_STATUS" >> $GITHUB_ENV
 
-          # 최근 상태 이력 (현재 런 제외, 최신→과거 10개) → Slack 디바운스(단발 blip 억제)·불안정(flapping) 판정용
-          RECENT_STATUSES=$(python3 -c "import json; d=json.load(open('/tmp/statuses.json')); ks=sorted(d,reverse=True)[:10]; print(','.join(d[k] for k in ks))" 2>/dev/null || echo "")
+          # 최근 상태 이력 (현재 런 제외, 최신→과거 전체 — statuses.json 은 500런 상한) → Slack 디바운스(단발 blip 억제)·불안정(flapping) 판정용
+          # 예전엔 10개만 넘겨 연속 횟수가 11에서 멈췄다. 반복 알림은 2·8·14회째…인데 11에 묶이면 8회째 뒤로는
+          # 조건을 다시 못 만나, 장애가 5시간을 넘기면 '지속 중' 알림과 이슈 코멘트가 끊겼다.
+          RECENT_STATUSES=$(python3 -c "import json; d=json.load(open('/tmp/statuses.json')); ks=sorted(d,reverse=True); print(','.join(d[k] for k in ks))" 2>/dev/null || echo "")
           echo "RECENT_STATUSES=$RECENT_STATUSES" >> $GITHUB_ENV
 
           # 상태 이력·집계는 운영 런에서만 갱신한다 — 검증 런이 섞이면 가동률과 알림 판정이 왜곡된다.
@@ -155,8 +173,8 @@ jobs:
           cp /tmp/daily-stats.json reports/daily-stats.json
           cp /tmp/failures-history.json reports/failures-history.json
 
-          # 롤링 백업: 집계 파일은 루트에 단일본만 있어 손상/유실 시 복구 불가(120일 지난 월은 폴더도 없어 백필 불가).
-          # 보존되는 이번 런 폴더에 스냅샷을 남겨 최근 120일치 복구 지점을 확보한다(폴더가 prune되면 함께 정리됨).
+          # 롤링 백업: 집계 파일은 루트에 단일본만 있어 손상/유실 시 복구 불가(보존 기간이 지난 날은 폴더도 없어 백필 불가).
+          # 보존되는 이번 런 폴더에 스냅샷을 남겨 최근 14일치(보존 기간) 복구 지점을 확보한다(폴더가 prune되면 함께 정리됨).
           cp /tmp/monthly-stats.json /tmp/daily-stats.json reports/$DATETIME/
 
           python3 scripts/generate_index.py /tmp/all_runs.txt "$DATETIME" /tmp/statuses.json /tmp/perf-history.json /tmp/monthly-stats.json /tmp/daily-stats.json /tmp/failures-history.json reports/index.html /tmp/coverage.json /tmp/stats-meta.json
@@ -174,9 +192,15 @@ jobs:
           folder: reports
           clean: false
 
-      - name: 오래된 리포트 폴더 정리 (120일 경과 · 용량 방어)
+      # 보존 14일 — 하루 48런 × 런당 약 0.6MB ≈ 하루 29MB 라 14일이면 약 400MB 로 Pages 1GB 한도의 절반 아래다.
+      # 대시보드가 링크하는 실행 목록은 최근 500런(약 10.4일)이라 14일이면 전부 열린다.
+      # (예전 120일은 하루 3~9런이던 때 기준 — 48런/일로는 약 3.5GB 가 된다)
+      - name: 오래된 리포트 폴더 정리 (14일 경과 · 용량 방어)
         if: env.IS_PRODUCTION_RUN == 'true'
         continue-on-error: true
+        env:
+          # 체크아웃이 토큰을 남기지 않으므로 push 에 쓸 토큰을 이 단계에만 준다.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/prune_old_reports.py
 
       - name: Slack 알림 (장애 발생 / 실행 실패 / 복구 전환 시)
@@ -204,6 +228,7 @@ jobs:
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           REPORT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: |
@@ -218,14 +243,41 @@ jobs:
           EXISTING=$(gh issue list --state open --label "$ISSUE_LABEL" --json number --jq '.[0].number') \
             || { echo "::warning title=이슈 조회 실패::열린 장애 이슈를 조회하지 못했습니다 — 새 이슈 생성으로 진행"; EXISTING=""; }
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --body "🔁 장애 지속 감지 — $FAIL_TIME ([실행 로그]($REPORT_URL) · [대시보드]($PAGES_URL))" \
-              || echo "::warning title=이슈 코멘트 실패::#$EXISTING 에 코멘트를 달지 못했습니다"
-            echo "기존 이슈 #$EXISTING 에 코멘트 추가 (중복 생성 방지)"
+            # 코멘트도 Slack 과 같은 간격으로만 단다(연속 2회째, 그 뒤 6런=3시간마다). 예전엔 장애가 이어지는
+            # 동안 30분마다 달려 이슈 하나에 코멘트 수십 개가 쌓였다(ALERT_REPEAT 기본값 6 과 맞춘다).
+            if [ $(( (FAIL_STREAK - 2) % 6 )) -eq 0 ]; then
+              gh issue comment "$EXISTING" --body "🔁 장애 지속 감지 (연속 ${FAIL_STREAK}회째) — $FAIL_TIME ([실행 로그]($REPORT_URL) · [대시보드]($PAGES_URL))" \
+                || echo "::warning title=이슈 코멘트 실패::#$EXISTING 에 코멘트를 달지 못했습니다"
+              echo "기존 이슈 #$EXISTING 에 코멘트 추가 (중복 생성 방지)"
+            else
+              echo "기존 이슈 #$EXISTING — 연속 ${FAIL_STREAK}회째, 코멘트 반복 억제 (6런마다)"
+            fi
           else
-            BODY=$(printf "## 이지랩 헬스체크 실패\n\n**감지 시각:** %s\n\n### 리포트 확인\n- [GitHub Actions 실행 로그](%s)\n- [헬스체크 리포트 페이지](%s)\n\n> 자동 생성된 이슈입니다. 서비스 복구 후 직접 닫아주세요." "$FAIL_TIME" "$REPORT_URL" "$PAGES_URL")
+            BODY=$(printf "## 이지랩 헬스체크 실패\n\n**감지 시각:** %s\n\n### 리포트 확인\n- [GitHub Actions 실행 로그](%s)\n- [헬스체크 리포트 페이지](%s)\n\n> 자동 생성된 이슈입니다. 점검이 다시 정상으로 돌아오면 자동으로 닫힙니다." "$FAIL_TIME" "$REPORT_URL" "$PAGES_URL")
             gh issue create --title "🚨 헬스체크 실패 감지 - $FAIL_TIME" --body "$BODY" --label "$ISSUE_LABEL" \
               || echo "::warning title=이슈 생성 실패::장애 이슈를 만들지 못했습니다 — 실행 로그의 gh 오류를 확인하세요"
           fi
+
+      # 복구되면 열린 장애 이슈를 닫는다. 예전엔 손으로 닫아야 해서, 닫지 않은 이슈 하나에 몇 달 뒤의
+      # 무관한 장애 코멘트까지 계속 쌓였다. 이번 런이 정상(PASS/WARN)이면 열린 장애 이슈를 모두 닫는다.
+      # '직전 런이 FAIL' 조건은 두지 않는다 — 장애 끝에 미완주 런(UNKNOWN)이 하나 끼거나 복구 런의 리포트가
+      # 실패하면 그 조건을 영영 못 만나 이슈가 열린 채 남는다. 열린 이슈가 없으면 아무 일도 하지 않는다.
+      - name: 복구 시 장애 이슈 닫기
+        if: "!cancelled() && steps.report.outcome == 'success' && env.IS_PRODUCTION_RUN == 'true' && (env.HEALTH_STATUS == 'PASS' || env.HEALTH_STATUS == 'WARN')"
+        timeout-minutes: 5
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REPORT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          DONE_TIME=$(TZ=Asia/Seoul date +'%Y-%m-%d %H:%M KST')
+          OPEN=$(gh issue list --state open --label "healthcheck-fail" --json number --jq '.[].number') \
+            || { echo "::warning title=이슈 조회 실패::열린 장애 이슈를 조회하지 못해 닫기를 건너뜁니다"; OPEN=""; }
+          for n in $OPEN; do
+            gh issue close "$n" --comment "✅ 복구 확인 — $DONE_TIME ([실행 로그]($REPORT_URL)). 자동으로 닫습니다. 다시 장애가 감지되면 새 이슈가 생성됩니다." \
+              || echo "::warning title=이슈 닫기 실패::#$n 을 닫지 못했습니다"
+          done
 
       # 헬스체크 '파이프라인 자체'가 깨졌을 때의 알림. 위 사이트 알림은 리포트 저장 단계가
       # 만드는 HEALTH_STATUS 로 판단하므로, 그 앞(설치·타입 체크·판정 규칙 테스트·브라우저
@@ -238,6 +290,7 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
