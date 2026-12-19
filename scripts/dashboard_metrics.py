@@ -250,6 +250,35 @@ def expected_runs_per_day(date, history=SCHEDULE_HISTORY):
     return rate
 
 
+def fill_missing_days(daily_runs, until):
+    """집계에 키가 없는 날(하루 종일 한 번도 안 돈 날)을 0 으로 채운다.
+
+    daily-stats 는 런이 돌아야 그 날 키가 생긴다. 그대로 실행률을 내면 감시가 며칠 통째로 멈춘
+    구간이 분모에서 빠져, 정작 가장 심한 공백이 100% 로 보인다. 첫 날부터 until(포함, 'YYYY-MM-DD')
+    까지 달력 날짜를 모두 채워 넣는다. until 이 비었거나 날짜가 아니면 채우지 않고 그대로 돌려준다.
+    """
+    from datetime import date as _date, timedelta as _td
+    out = dict(daily_runs)
+    try:
+        end = _date.fromisoformat(until)
+    except (TypeError, ValueError):
+        return out
+    # 날짜 모양이 아닌 키 하나 때문에 채우기 전체가 꺼지면 공백이 다시 숨는다 — 그런 키만 건너뛴다.
+    days = []
+    for k in daily_runs:
+        try:
+            days.append(_date.fromisoformat(k))
+        except (TypeError, ValueError):
+            continue
+    if not days:
+        return out
+    d = min(days)
+    while d <= end:
+        out.setdefault(d.isoformat(), 0)
+        d += _td(days=1)
+    return out
+
+
 def execution_rate(daily_runs, history=SCHEDULE_HISTORY, changed_days=SCHEDULE_CHANGE_DAYS,
                    since=SCHEDULE_ONLY_FROM):
     """점검 실행률 = 실제 실행 / 기대 실행.

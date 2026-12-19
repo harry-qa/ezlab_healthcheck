@@ -12,7 +12,7 @@ from dashboard_metrics import (
     open_quality_warnings, current_state, month_buckets, is_migrated,
     vector_of, merge_bucket, vector_invariant_errors, vector_shape_errors, vector_replaced,
     occurrence_states, is_recovery_record, OCCURRENCE_NEW, OCCURRENCE_PERSISTING,
-    expected_runs_per_day, execution_rate, SCHEDULE_HISTORY, SCHEDULE_CHANGE_DAYS,
+    expected_runs_per_day, execution_rate, fill_missing_days, SCHEDULE_HISTORY, SCHEDULE_CHANGE_DAYS,
     SCHEDULE_ONLY_FROM,
 )
 
@@ -121,6 +121,23 @@ check('이력은 날짜 오름차순이어야 조회가 성립',
 # 상한을 두지 않는다 — 100% 초과는 기대값 표가 실제 cron 과 어긋났다는 신호다.
 check('기대보다 많이 돌면 100% 를 넘겨 그대로 드러낸다',
       execution_rate({'2026-08-20': 60}), (125.0, 60, 48, 1))
+
+# 하루 종일 안 돈 날은 집계에 키가 없다 — 0 으로 채우지 않으면 며칠짜리 공백이 100% 로 보인다.
+_gap = {'2026-12-10': 48, '2026-12-11': 48, '2026-12-15': 48}
+check('안 채우면 공백이 안 보인다 (채우기가 필요한 이유)', execution_rate(_gap), (100.0, 144, 144, 3))
+check('빈 날을 0 으로 채우면 공백이 분모에 들어간다',
+      execution_rate(fill_missing_days(_gap, '2026-12-15')), (50.0, 144, 288, 6))
+check('마지막 런 뒤의 공백도 until 까지 채운다',
+      fill_missing_days({'2026-12-10': 48}, '2026-12-12'),
+      {'2026-12-10': 48, '2026-12-11': 0, '2026-12-12': 0})
+check('있는 값은 건드리지 않는다', fill_missing_days({'2026-12-10': 7, '2026-12-11': 3}, '2026-12-11'),
+      {'2026-12-10': 7, '2026-12-11': 3})
+check('until 이 첫 날보다 앞이면 그대로', fill_missing_days({'2026-12-10': 7}, '2026-12-01'), {'2026-12-10': 7})
+check('until 이 비면 채우지 않는다', fill_missing_days({'2026-12-10': 7}, ''), {'2026-12-10': 7})
+check('빈 입력은 빈 값', fill_missing_days({}, '2026-12-10'), {})
+check('날짜가 아닌 키가 섞여도 나머지는 채운다',
+      fill_missing_days({'2026-12-01': 48, 'garbage': 3}, '2026-12-03'),
+      {'2026-12-01': 48, 'garbage': 3, '2026-12-02': 0, '2026-12-03': 0})
 
 print("\n== 열린 품질 경고 (결함 단위 상태 관리) ==")
 OG = 'cdn.ezlab.im/og.png|HTTP_4XX'

@@ -23,6 +23,10 @@ export default defineConfig({
     /* 헬스체크는 trace 불필요 (파일 크기 문제로 CI 배포 실패 방지) */
     trace: 'off',
 
+    /* 요소 동작(innerText·click 등)의 기본 제한. 기본값 0(무제한)이면 한 호출이 멈출 때 전체 타임아웃(10분)까지
+       붙잡혀 리포트가 안 남는다. 개별 호출에 timeout 을 준 곳은 그 값이 우선한다. */
+    actionTimeout: 15000,
+
     /* 로컬: 브라우저 창 열림 / CI: headless 실행 */
     headless: process.env.CI ? true : false,
   },

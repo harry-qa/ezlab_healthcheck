@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dashboard_metrics import (
     AVAILABLE, OUTAGE, INDETERMINATE,
     OCCURRENCE_NEW, OCCURRENCE_PERSISTING,
-    classify_counts, availability, completion_rate, no_warning_rate, execution_rate,
+    classify_counts, availability, completion_rate, no_warning_rate, execution_rate, fill_missing_days,
     SCHEDULE_ONLY_FROM,
     open_quality_warnings, occurrence_states, is_recovery_record,
     current_state, month_buckets, is_migrated,
@@ -107,6 +107,13 @@ _daily_runs = {
     for d, v in daily_stats.items()
     if isinstance(v, dict) and d != _today_kst
 }
+# 한 번도 안 돈 날은 집계에 키가 없다 — 어제까지 달력 날짜를 0 으로 채워야 며칠짜리 공백이 실행률에 잡힌다.
+# (안 채우면 '최근 7일'이 달력 7일이 아니라 '런이 있었던 마지막 7일'이 돼 공백이 100% 로 보인다)
+try:
+    _yesterday_kst = (datetime.strptime(_today_kst, '%Y-%m-%d') - timedelta(days=1)).strftime('%Y-%m-%d')
+except ValueError:
+    _yesterday_kst = ''
+_daily_runs = fill_missing_days(_daily_runs, _yesterday_kst)
 exec_rate, exec_actual, exec_expected, exec_days = execution_rate(_daily_runs)
 _recent_days = dict(sorted(_daily_runs.items())[-7:])
 exec7_rate, exec7_actual, exec7_expected, exec7_days = execution_rate(_recent_days)
@@ -536,8 +543,18 @@ def make_donut_svg(avail_n, outage_n, indet_n, rate):
                 f'transform="rotate(-90,50,50)"/>'
             )
         cum += seg
-    label = f'{round(rate)}%' if rate is not None else '–'
-    size = 16 if rate is not None else 20
+    # 반올림으로 100 이 되면 안 된다 — 99.86%(FAIL 2건)가 '100%' 로 보이면 바로 옆 'FAIL 2' 와 어긋난다.
+    # 99 초과 100 미만은 소수 한 자리로 보여 준다(rate 는 이미 소수 한 자리로 반올림돼 들어온다: 99.86 → 99.9%).
+    # 그 반올림으로 100.0 이 된 경우(예: 2000런 중 FAIL 1)도 장애가 한 건이라도 있으면 100% 로 적지 않는다.
+    if rate is None:
+        label = '–'
+    elif rate >= 100 and outage_n > 0:
+        label = '99.9%'
+    elif 99 < rate < 100:
+        label = f'{int(rate * 10) / 10}%'
+    else:
+        label = f'{round(rate)}%'
+    size = 20 if rate is None else 13 if '.' in label else 16
     center = (f'<text x="50" y="55" text-anchor="middle" font-size="{size}" font-weight="700" '
               f'fill="#e6edf3">{label}</text>')
     return f'<svg viewBox="0 0 100 100" width="88" height="88">{"".join(segs)}{center}</svg>'

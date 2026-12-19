@@ -29,6 +29,7 @@ import {
   findMaintenancePhrase,
   judgeMaintenance,
   visibleTextFromHtml,
+  isNavigationAbort,
 } from './judgment-rules';
 
 // ── ezlab.spec.ts 와 동일한 판정 규칙 ───────────────────────────────
@@ -1178,10 +1179,36 @@ test.describe('점검 페이지 판정', () => {
       expect(judgeMaintenance(200, t).result, t).toBe('PASS');
     }
   });
+  test('API 요청 실패 분류 — 페이지 이동으로 취소된 요청은 장애가 아니다', () => {
+    expect(isNavigationAbort('net::ERR_ABORTED')).toBe(true);
+    expect(isNavigationAbort('NS_BINDING_ABORTED')).toBe(true);
+    expect(isNavigationAbort('Load request cancelled')).toBe(true);
+    // 실제 실패 — 판정 대상에 들어가야 한다
+    expect(isNavigationAbort('net::ERR_CONNECTION_REFUSED')).toBe(false);
+    expect(isNavigationAbort('net::ERR_CONNECTION_RESET')).toBe(false);
+    expect(isNavigationAbort('net::ERR_NAME_NOT_RESOLVED')).toBe(false);
+    expect(isNavigationAbort('net::ERR_TIMED_OUT')).toBe(false);
+    expect(isNavigationAbort('net::ERR_FAILED')).toBe(false);
+    // 원인을 모르면 취소로 보지 않는다
+    expect(isNavigationAbort('')).toBe(false);
+  });
+
   test("'서버 점검 안내'는 FAIL, 끝난 점검 공지 '(완료)'는 PASS", () => {
     expect(judgeMaintenance(200, '서버 점검 안내').result).toBe('FAIL');
     expect(judgeMaintenance(200, '[공지] 12월 서버 점검 안내 (완료)').result).toBe('PASS');
     expect(judgeMaintenance(200, '[공지] 12월 서비스 점검 안내 (완료)').result).toBe('PASS');
+    // 말머리로 붙은 '[완료]'도 끝난 점검 공지다 — 뒤에 붙은 '(완료)'만 걸러서 앞에 붙으면 FAIL 이 났다.
+    expect(judgeMaintenance(200, '[완료] 서버 점검 안내').result).toBe('PASS');
+    // 소괄호 '(완료)'는 앞 공지의 꼬리표일 수 있어 말머리로 보지 않는다 — 뒤따르는 안내는 그대로 FAIL
+    expect(judgeMaintenance(200, '정기 점검 안내 (완료) 서버 점검 안내 12/24').result).toBe('FAIL');
+    expect(judgeMaintenance(200, '[완료] 12월 서버 점검 안내').result).toBe('PASS');
+    // 다른 줄의 '[완료]'나 멀리 떨어진 '[완료]'는 실제 점검 안내를 가리지 않는다
+    expect(judgeMaintenance(200, '[완료] 지난 공지\n서버 점검 안내').result).toBe('FAIL');
+    expect(judgeMaintenance(200, '[완료] 지난달에 올렸던 아주 긴 제목의 다른 공지 글 서버 점검 안내').result).toBe('FAIL');
+    expect(judgeMaintenance(200, '[完了] サーバーメンテナンスのお知らせ').result).toBe('PASS');
+    expect(judgeMaintenance(200, '[已完成] 伺服器維護公告').result).toBe('PASS');
+    // 말머리가 '완료'가 아니면 그대로 FAIL
+    expect(judgeMaintenance(200, '[공지] 서버 점검 안내').result).toBe('FAIL');
   });
   test("'중' 뒤 조사·어미는 점검 상태로 본다 — 중입니다·중에는·중인", () => {
     for (const t of ['점검중입니다', '점검 중에는 이용이 제한됩니다', '현재 점검 중인 서비스', '점검 중.']) {
