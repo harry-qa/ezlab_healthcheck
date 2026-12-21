@@ -668,11 +668,11 @@ test.describe('STEP2 API 관측자', () => {
 // HTTP 403 이나 .exe 확장자 같은 증상으로 일괄 무시하면 진짜 장애까지 가려지므로
 // 반드시 제품 단위 정책으로만 분기한다.
 test.describe('제품 배포 플랫폼 정책', () => {
-  // 운영 목록(ezlab.spec.ts 의 MOBILE_ONLY_PRODUCTS)은 지금 비어 있다 — 이지다운이 2026-09-30
-  // 윈도우 설치 파일을 배포하면서 빠졌다. 정책 분기 자체는 남아 있으므로 가상의 제품으로 규칙을 고정한다.
+  // ezlab.spec.ts 의 MOBILE_ONLY_PRODUCTS 와 같게 유지할 것. 이지다운은 2026-09-30 윈도우 설치 파일을 배포하면서 빠졌고,
+  // 이지리더(Android·iOS 앱)가 2026-12-21 들어갔다 — 사이트 API 가 없는 설치 파일 주소를 내려줘 403 FAIL 이 났다.
   const MOBILE_ONLY = [
-    { pattern: /\/tool\/ezmobile(\/|$)/i, product: '모바일 전용 예시',
-      reason: '모바일 전용 앱(Google Play 배포) — 데스크톱 설치 파일·다운로드 버튼 검증 대상 아님' },
+    { pattern: /\/tool\/ezreader(?:\/|[?#]|$)/i, product: '이지리더',
+      reason: '모바일 전용 앱(Android·iOS) — 윈도우 설치 파일·다운로드 버튼 검증 대상 아님' },
   ];
   const mobileOnly = (url: string) => MOBILE_ONLY.find(p => p.pattern.test(url));
 
@@ -691,14 +691,26 @@ test.describe('제품 배포 플랫폼 정책', () => {
   const C = 'https://cdn.ezlab.im/tool';
   const P = 'https://ezlab.im/ko/tool';
 
-  test('모바일 전용 제품의 .exe 403 → FAIL 아님, 정책 SKIP', () => {
-    expect(gradeInstaller(`${C}/ezmobile/ezMobile_Setup_home.exe`, 403)).toBe('SKIP');
-    expect(gradeInstaller(`${C}/ezmobile/ezMobile_Setup_home.exe`, 403)).not.toBe('FAIL');
+  test('이지리더(모바일 전용)의 .exe 403 → FAIL 아님, 정책 SKIP', () => {
+    expect(gradeInstaller(`${C}/ezreader/ezReader_Setup_home.exe`, 403)).toBe('SKIP');
+    expect(gradeInstaller(`${C}/ezreader/ezReader_Setup_home.exe`, 403)).not.toBe('FAIL');
   });
 
-  test('모바일 전용 제품 다운로드 버튼 없음 → WARN 아님, 정책 SKIP', () => {
-    expect(gradeButton(`${P}/ezmobile`, 200, false)).toBe('SKIP');
-    expect(gradeButton(`${P}/ezmobile`, 200, false)).not.toBe('WARN');
+  test('이지리더 다운로드 버튼 없음 → WARN 아님, 정책 SKIP (4개 언어)', () => {
+    for (const l of ['ko', 'en', 'jp', 'tw']) {
+      expect(gradeButton(`https://ezlab.im/${l}/tool/ezreader`, 200, false)).toBe('SKIP');
+    }
+  });
+
+  test('이지리더도 도구 페이지 생존 검사는 유지된다 — 404·5xx·응답 없음은 FAIL', () => {
+    expect(gradeButton(`${P}/ezreader`, 404, false)).toBe('FAIL');
+    expect(gradeButton(`${P}/ezreader`, 500, false)).toBe('FAIL');
+    expect(gradeButton(`${P}/ezreader`, 0, false)).toBe('FAIL');
+  });
+
+  test('이름이 비슷한 다른 경로는 모바일 전용 아님', () => {
+    expect(gradeInstaller(`${C}/ezreaderpro/ezReaderPro_Setup_home.exe`, 403)).toBe('FAIL');
+    expect(gradeButton(`${P}/ezreader-beta`, 200, false)).toBe('WARN');
   });
 
   test('이지다운은 데스크톱 제품 — .exe 403 은 FAIL, 버튼 없음은 WARN', () => {
@@ -726,9 +738,10 @@ test.describe('제품 배포 플랫폼 정책', () => {
 
 // 출시 전 제품: 메인 링크만 선배포돼 도구 페이지가 아직 404 인 경우 (ezlab.spec.ts 의 PRE_RELEASE_PRODUCTS).
 // 404 일 때만, 그리고 예외 기한(until, 한국 날짜) 안에서만 SKIP 이다. 그 밖은 기존 판정 그대로.
+// 운영 목록은 지금 비어 있다 — 이지리더는 2026-12-21 도구 페이지가 공개돼 빠졌다. 규칙은 가상의 제품으로 고정한다.
 test.describe('출시 전 제품 정책', () => {
   const PRE_RELEASE = [
-    { pattern: /\/tool\/ezreader\/?(?:[?#]|$)/i, product: '이지리더', until: '2026-12-30' },
+    { pattern: /\/tool\/ezupcoming\/?(?:[?#]|$)/i, product: '출시 전 예시', until: '2026-12-30' },
   ];
   const preReleaseOf = (url: string, status: number, today: string) => (status === 404
     ? PRE_RELEASE.find(p => p.pattern.test(url) && today <= p.until)
@@ -741,30 +754,30 @@ test.describe('출시 전 제품 정책', () => {
   const P = 'https://ezlab.im';
 
   test('기한 안의 출시 전 제품 404 → FAIL 아님, 정책 SKIP (4개 언어 · 언어 없는 링크)', () => {
-    for (const u of [`${P}/ko/tool/ezreader`, `${P}/en/tool/ezreader`, `${P}/jp/tool/ezreader/`, `${P}/tw/tool/ezreader`, `${P}/tool/ezreader`]) {
+    for (const u of [`${P}/ko/tool/ezupcoming`, `${P}/en/tool/ezupcoming`, `${P}/jp/tool/ezupcoming/`, `${P}/tw/tool/ezupcoming`, `${P}/tool/ezupcoming`]) {
       expect(gradePage(u, 404, '2026-12-16')).toBe('SKIP');
     }
-    expect(gradePage(`${P}/ko/tool/ezreader`, 404, '2026-12-30')).toBe('SKIP'); // 기한 당일까지
+    expect(gradePage(`${P}/ko/tool/ezupcoming`, 404, '2026-12-30')).toBe('SKIP'); // 기한 당일까지
   });
 
   test('기한이 지나면 예외가 풀려 다시 FAIL', () => {
-    expect(gradePage(`${P}/ko/tool/ezreader`, 404, '2026-12-31')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezupcoming`, 404, '2026-12-31')).toBe('FAIL');
   });
 
   test('404 가 아닌 실패(5xx·응답 없음·403)는 출시 전 제품이어도 FAIL', () => {
-    expect(gradePage(`${P}/ko/tool/ezreader`, 500, '2026-12-16')).toBe('FAIL');
-    expect(gradePage(`${P}/ko/tool/ezreader`, 0, '2026-12-16')).toBe('FAIL');
-    expect(gradePage(`${P}/ko/tool/ezreader`, 403, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezupcoming`, 500, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezupcoming`, 0, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezupcoming`, 403, '2026-12-16')).toBe('FAIL');
   });
 
   test('출시되어 페이지가 열리면(200) 정상 검사', () => {
-    expect(gradePage(`${P}/ko/tool/ezreader`, 200, '2026-12-16')).toBe('PASS');
+    expect(gradePage(`${P}/ko/tool/ezupcoming`, 200, '2026-12-16')).toBe('PASS');
   });
 
   test('다른 도구 페이지의 404 는 그대로 FAIL — 경로가 비슷해도 예외 아님', () => {
     expect(gradePage(`${P}/ko/tool/ezcapture`, 404, '2026-12-16')).toBe('FAIL');
-    expect(gradePage(`${P}/ko/tool/ezreader-beta`, 404, '2026-12-16')).toBe('FAIL');
-    expect(gradePage(`${P}/ko/tool/ezreaderx`, 404, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezupcoming-beta`, 404, '2026-12-16')).toBe('FAIL');
+    expect(gradePage(`${P}/ko/tool/ezupcomingx`, 404, '2026-12-16')).toBe('FAIL');
   });
 });
 

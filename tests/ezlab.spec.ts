@@ -251,9 +251,15 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // 애초에 해당 검사가 성립하지 않으므로 '실패'가 아니라 '검사 대상 아님'이다.
   // HTTP 403 이나 .exe 확장자 같은 '증상'으로 일괄 무시하면 진짜 장애까지 가려지므로,
   // 반드시 제품 단위 정책으로만 분기한다. 여기 없는 제품은 전부 데스크톱으로 본다.
-  // 현재 해당 제품 없음. 이지다운은 2026-09-30 윈도우 설치 파일(ezDown_Setup_home.exe)이 배포돼
-  // 데스크톱 제품이 됐다 — 목록에 남겨두면 그 파일과 다운로드 버튼이 깨져도 SKIP 으로 가려진다.
-  const MOBILE_ONLY_PRODUCTS: { pattern: RegExp; product: string; reason: string }[] = [];
+  // 이지다운은 2026-09-30 윈도우 설치 파일(ezDown_Setup_home.exe)이 배포돼 데스크톱 제품이 됐다 — 목록에 남겨두면
+  // 그 파일과 다운로드 버튼이 깨져도 SKIP 으로 가려진다.
+  // 이지리더는 Android·iOS 앱이다(도구 페이지 권장 사양 'Android 11 이상 · iOS 17.4 이상', 2026-12-21 확인).
+  // 그런데 사이트 /api/tools/info 가 download_url 로 cdn .../ezreader/ezReader_Setup_home.exe 를 내려주고(파일 없음, 403)
+  // 페이지 본문에도 다운로드 버튼이 없어 매 런 STEP4-1 FAIL + STEP4 WARN 4건이 났다. 도구 페이지 생존(404·5xx)은 그대로 본다.
+  const MOBILE_ONLY_PRODUCTS: { pattern: RegExp; product: string; reason: string }[] = [
+    { pattern: /\/tool\/ezreader(?:\/|[?#]|$)/i, product: '이지리더',
+      reason: '모바일 전용 앱(Android·iOS) — 윈도우 설치 파일·다운로드 버튼 검증 대상 아님' },
+  ];
   const mobileOnly = (url: string) => MOBILE_ONLY_PRODUCTS.find(p => p.pattern.test(url));
   // 정책으로 건너뛴 항목 — PASS 로 올리지 않고 별도로 남긴다(스코어·판정에 영향 없음).
   const policySkips: { step: string; product: string; url: string; reason: string }[] = [];
@@ -270,10 +276,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   //   페이지가 열리면(200) 다른 도구와 똑같이 검사한다.
   // until(한국 날짜)이 지나면 자동으로 예외가 풀려 다시 FAIL 이 된다 — 예외를 잊고 진짜 장애를 가리지 않게 하기 위함.
   // 출시 일정이 바뀌면 until 을 고치고, 출시되면 항목을 지운다.
-  const PRE_RELEASE_PRODUCTS: { pattern: RegExp; product: string; until: string; reason: string }[] = [
-    { pattern: /\/tool\/ezreader\/?(?:[?#]|$)/i, product: '이지리더', until: '2026-12-30',
-      reason: '출시 전 — 메인 링크만 선배포돼 도구 페이지가 아직 없음 (출시일 미정, 예외 기한 2026-12-30)' },
-  ];
+  // 현재 해당 제품 없음 — 이지리더는 도구 페이지가 공개돼(2026-12-21 200 확인) 뺐다. 이제 404 면 장애다.
+  const PRE_RELEASE_PRODUCTS: { pattern: RegExp; product: string; until: string; reason: string }[] = [];
   const kstToday = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Seoul' }); // YYYY-MM-DD
   const preReleaseOf = (url: string, status: number) => (status === 404
     ? PRE_RELEASE_PRODUCTS.find(p => p.pattern.test(url) && kstToday() <= p.until)
