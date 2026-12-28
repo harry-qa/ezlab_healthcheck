@@ -26,6 +26,9 @@ import {
   isNavigationAbort,
   judgeApiWait,
   countRecoverySignals,
+  isBlockedBeacon,
+  checkInstallFile,
+  isImageCoverageMissing,
   API_WAIT_MAX_MS,
   REPORT_SAFETY_MS,
   TEST_TIMEOUT_MS,
@@ -167,7 +170,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // GitHub 러너는 IP가 유동적이라 GA4 내부 트래픽 필터(IP 기반)로는 걸러낼 수 없다 → 발신을 막는다.
   // 1단계로 '수집 엔드포인트'만 막고 렌더에 관여하는 로더(gtag.js/gtm.js)와 SDK는 통과시킨다.
   // page.route는 page.request를 가로채지 않으므로 외부 링크 검증(STEP3)에는 영향이 없다.
-  const BEACON_RE = /(google-analytics\.com|analytics\.google\.com|\/g\/collect|\/collect\?|\/ccm\/collect|doubleclick\.net|googlesyndication\.com\/pagead|googleads\.g\.doubleclick|onetag\.co\.kr\/(log|collect|track))/i;
+  // 대상 패턴과 자사 제외 규칙은 judgment-rules.ts 의 isBlockedBeacon 에 있다.
   // 우리가 의도적으로 끊은 요청 — requestfailed에서 실제 장애와 구분한다.
   // URL Set이 아니라 Request 객체로 기록한다: 같은 URL이 나중에 실제로 실패했을 때 그걸
   // '우리가 막은 것'으로 오인하지 않기 위함. route.abort()의 errorText는 ERR_FAILED/ERR_ABORTED가
@@ -665,6 +668,10 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
       shotCount++;
       return { type: 'diagnostic', path: filePath };
     } catch {
+      // 깨진 화면을 계속 쓰면 남은 진단 카드가 전부 실패한다 → 버리고 다음 건에서 새로 연다.
+      const broken = diagPage;
+      diagPage = null;
+      await broken?.close().catch(() => {});
       return null;
     }
   }
@@ -931,7 +938,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   if (NET_POLICY_ON) await page.route('**/*', async route => {
     const req = route.request();
     const url = req.url();
-    if (BEACON_RE.test(url)) {
+    if (isBlockedBeacon(url)) {
       intentionalAborts.add(req);
       blockedBeacons++;
       await route.abort('blockedbyclient').catch(() => {}); // 로그 가독성용 — 제외 근거는 WeakSet
@@ -1733,13 +1740,31 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
           // 3층: DOM <img src> — 네트워크로 요청되지 않은 지연 로딩 이미지 보완.
           // 응답 확인만 먼저 묶어서 끝낸다. 판정·증거·읽기 실패 처리는 아래 순회가 그대로 맡고, 이미 확인한 주소는
           // verifyImage 가 건너뛴다. 여기서 못 읽거나 예산에 걸려 남은 이미지는 아래에서 예전처럼 한 건씩 확인한다.
-          const domSrcs = await page.locator('img')
-            .evaluateAll(els => els.map(e => e.getAttribute('src') ?? '')).catch(() => [] as string[]);
+          const readOwnDomImages = async () => {
+            const srcs = await page.locator('img')
+              .evaluateAll(els => els.map(e => e.getAttribute('src') ?? '')).catch(() => null);
+            return srcs && srcs
+              .filter(src => src && !src.startsWith('data:') && !src.startsWith('blob:'))
+              .map(src => normalizeImageUrl(src, baseUrl))
+              .filter(({ fetchUrl }) => isOwnHost(fetchUrl));
+          };
+          const contentOk = missingKeywords.length === 0;
+          let ownDomImages = await readOwnDomImages();
+          if (isImageCoverageMissing({ contentOk, ownDomImages: ownDomImages?.length ?? null })) {
+            await page.waitForTimeout(retryDelayMs(1)); // 늦게 그려지는 중일 수 있어 한 번만 더 본다
+            ownDomImages = await readOwnDomImages();
+          }
+          if (isImageCoverageMissing({ contentOk, ownDomImages: ownDomImages?.length ?? null })) {
+            warnCount++;
+            const ts = kstNow();
+            const total = await page.locator('img').count().catch(() => 0);
+            const symptom = `메인 화면에서 확인할 자사 이미지 0건 (전체 <img> ${total}개) — 화면 이미지를 점검하지 못함`;
+            console.log(`[WARN][이미지][${lang}] ${symptom} ${targetUrl} @ ${ts}`);
+            await recordIssue({ step: 'STEP5·이미지검증', type: '이미지', lang, url: targetUrl, status: 200, responseTime: 0, symptom, timestamp: ts, severity: 'WARN' }, { visual: true, label: `경고_이미지0건_${lang}` });
+          }
           const toVerify = new Map<string, string>(); // requestUrl → 원본 자산
-          for (const src of domSrcs) {
-            if (!src || src.startsWith('data:') || src.startsWith('blob:')) continue;
-            const { fetchUrl, displayUrl } = normalizeImageUrl(src, baseUrl);
-            if (isOwnHost(fetchUrl) && !imgActiveVerified.has(fetchUrl)) toVerify.set(fetchUrl, displayUrl);
+          for (const { fetchUrl, displayUrl } of ownDomImages ?? []) {
+            if (!imgActiveVerified.has(fetchUrl)) toVerify.set(fetchUrl, displayUrl);
           }
           const verifyQueue = [...toVerify];
           for (let i = 0; i < verifyQueue.length && !outOfBudget(); i += IMG_VERIFY_CONCURRENCY) {
@@ -2344,60 +2369,24 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     for (const fileUrl of fileUrls) {
       if (budgetHit('STEP4-1·파일검증')) { console.log('[SKIP][파일] 시간 예산 초과 — 이후 파일 건너뜀'); break; }
       const name = fileUrl.split('/').pop() ?? fileUrl;
-      let status = 0;
-      let note = '';
-      let fileRetrySkipped: 'budget' | undefined;
-      try {
-        // HEAD는 본문을 받지 않아 안전하다 — 1차로 여기서 판정한다.
-        const head = await page.request.head(fileUrl, { headers: headersFor(fileUrl), timeout: 8000 });
-        status = head.status();
-        // 설치 파일 주소가 200 + text/html 이면 CDN·웹서버가 없는 파일에 오류/폴백 페이지를 준 것이다
-        // (영상 검사 STEP 4-2 와 같은 기준). 파일이 있는 것으로 보면 안 된다.
-        const headType = String(head.headers()['content-type'] ?? '');
-        if ((status === 200 || status === 206) && /^text\/html/i.test(headType)) {
-          note = `파일이 아닌 응답 (HTTP ${status}, Content-Type: ${headType})`;
-          status = 0;
-        } else if (status !== 200 && status !== 206) {
-          // HEAD를 막는 CDN(405/403)일 수 있어 Range로 재확인한다. 본문 버퍼링을 피하려고
-          // page.request.get이 아니라 스트리밍 프로브를 쓴다(206 아니면 헤더 시점에 연결 파기).
-          let probe = await probeFileRange(fileUrl, headersFor(fileUrl));
-          // Range 프로브에 한해 5xx·응답없음(0)만 2초 후 1회 재시도 — 4xx(권한·존재)는 즉시 확정.
-          if (probe.status === 0 || probe.status >= 500) {
-            const delay = retryDelayMs(1);
-            if (!retryBudgetOk(delay, 8000)) {
-              fileRetrySkipped = 'budget';
-              probe = { ...probe, note: (probe.note ? probe.note + ' · ' : '') + '재시도 생략(예산 부족)' };
-            } else {
-              await page.waitForTimeout(delay);
-              const firstProbe = probe;
-              probe = await probeFileRange(fileUrl, headersFor(fileUrl));
-              if (probe.status === 206 || probe.status === 200) {
-                intermittentRecoveries.push({ step: 'STEP4-1·파일URL', type: '파일', lang: '-', url: fileUrl, status: probe.status, responseTime: 0, symptom: `파일 Range 간헐 실패 후 재시도 회복 (최초 ${firstProbe.status === 0 ? '응답 없음' : `HTTP ${firstProbe.status}`})`, timestamp: kstNow(), severity: 'INFO' });
-              }
-            }
-          }
-          const rangeOk = /^bytes\s+0-0\/\d+/i.test(probe.contentRange);
-          // bytes=0-0 은 정확히 1바이트가 와야 한다. 2바이트 이상이면 서버가 Range를 제대로
-          // 지키지 않은 것이라 '앞 1바이트만 받았다'는 전제가 깨진다 → 정상으로 보지 않는다.
-          if (probe.status === 206 && rangeOk && probe.bytes === 1) {
-            status = 206;
-            note = 'Range 확인 (1B 수신)';
-          } else if (probe.status === 206) {
-            // 206인데 Content-Range가 깨졌거나 수신량이 1바이트가 아니면 파일 존재를 확인한 게 아니다.
-            status = 0;
-            note = !rangeOk ? `Content-Range 형식 이상: "${probe.contentRange || '(없음)'}"`
-                            : `206이지만 수신 바이트 ${probe.bytes} (1바이트 기대)`;
-          } else if (probe.status === 200 && /^text\/html/i.test(probe.contentType)) {
-            status = 0;
-            note = `파일이 아닌 응답 (HTTP 200, Content-Type: ${probe.contentType})`;
-          } else {
-            status = probe.status;
-            note = probe.note;
-          }
-        }
-      } catch (e) {
-        status = 0;
-        note = (e as Error).message.split('\n')[0].slice(0, 60);
+      // HEAD 는 본문을 받지 않아 안전하다. Range 는 본문 버퍼링을 피하려고 page.request.get 이 아니라
+      // 스트리밍 프로브를 쓴다(206 아니면 헤더 시점에 연결 파기). 판정 순서는 checkInstallFile 에 있다.
+      const { status, note, retrySkipped: fileRetrySkipped, recoveredFrom } = await checkInstallFile({
+        head: async () => {
+          const head = await page.request.head(fileUrl, { headers: headersFor(fileUrl), timeout: 8000 });
+          return { status: head.status(), contentType: String(head.headers()['content-type'] ?? '') };
+        },
+        range: () => probeFileRange(fileUrl, headersFor(fileUrl)),
+        waitForRetry: async () => {
+          const delay = retryDelayMs(1);
+          if (!retryBudgetOk(delay, 8000)) return false;
+          // page.waitForTimeout 은 화면이 이미 죽었으면 예외를 던져 점검 전체를 멈춘다 — 파일 확인은 화면과 무관하다.
+          await new Promise(r => setTimeout(r, delay));
+          return true;
+        },
+      });
+      if (recoveredFrom) {
+        intermittentRecoveries.push({ step: 'STEP4-1·파일URL', type: '파일', lang: '-', url: fileUrl, status, responseTime: 0, symptom: `파일 확인 간헐 실패 후 재시도 회복 (최초 ${recoveredFrom})`, timestamp: kstNow(), severity: 'INFO' });
       }
 
       if (status === 200 || status === 206) {

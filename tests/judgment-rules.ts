@@ -12,6 +12,13 @@ export const isOwnHost = (u: string): boolean => {
   try { return OWN_HOST_RE.test(new URL(u).hostname); } catch { return false; }
 };
 
+// ── 분석·광고 수집(beacon) 차단 대상 ─────────────────────────────
+// scripts/probe_api_wait.mjs 에 같은 규칙이 있다(단독 실행이라 import 하지 않음) — 고치면 거기도 고친다.
+export const BEACON_RE = /(google-analytics\.com|analytics\.google\.com|\/g\/collect|\/collect\?|\/ccm\/collect|doubleclick\.net|googlesyndication\.com\/pagead|googleads\.g\.doubleclick|onetag\.co\.kr\/(log|collect|track))/i;
+
+/** 자사 주소는 패턴에 걸려도 막지 않는다 — '/api/collect?' 같은 자사 API 가 생기면 점검이 스스로 끊어 버린다. */
+export const isBlockedBeacon = (url: string): boolean => BEACON_RE.test(url) && !isOwnHost(url);
+
 /**
  * 링크가 이지랩 소유(내부)인지. 예전엔 `origin === 'https://ezlab.im'` 이라 ezdown.kr·www.ezlab.im
  * 링크가 외부(INFO)로 분류돼 장애가 나도 스코어에 반영되지 않았다 → 자사 판정(OWN_HOST_RE)과 통일한다.
@@ -204,3 +211,80 @@ export function countRecoverySignals(items: readonly { fingerprint: string; grou
   }
   return clusters.length;
 }
+
+// ── STEP4-1 설치 파일 존재 확인 ─────────────────────────────────
+export type FileRangeProbe = { status: number; contentRange: string; contentType: string; bytes: number; note: string };
+export type InstallFileResult = {
+  status: number;                 // 200·206 이면 정상, 그 밖은 실패(0 = 확인 불가)
+  note: string;
+  retrySkipped?: 'budget';
+  recoveredFrom?: string;         // 재시도로 회복했으면 최초 실패 내용
+};
+
+const isHtml = (contentType: string) => /^text\/html/i.test(contentType);
+const statusLabel = (status: number) => (status === 0 ? '응답 없음' : `HTTP ${status}`);
+
+function judgeFileRange(p: FileRangeProbe): { status: number; note: string } {
+  if (p.status === 206) {
+    // bytes=0-0 은 정확히 1바이트가 와야 한다. Content-Range 가 깨졌거나 수신량이 다르면 파일 존재를 확인한 게 아니다.
+    if (!/^bytes\s+0-0\/\d+/i.test(p.contentRange)) {
+      return { status: 0, note: `Content-Range 형식 이상: "${p.contentRange || '(없음)'}"` };
+    }
+    return p.bytes === 1
+      ? { status: 206, note: 'Range 확인 (1B 수신)' }
+      : { status: 0, note: `206이지만 수신 바이트 ${p.bytes} (1바이트 기대)` };
+  }
+  if (p.status === 200 && isHtml(p.contentType)) {
+    return { status: 0, note: `파일이 아닌 응답 (HTTP 200, Content-Type: ${p.contentType})` };
+  }
+  return { status: p.status, note: p.note };
+}
+
+/**
+ * 설치 파일 하나를 확인한다: HEAD → (막혔으면) Range → (5xx·응답 없음이면) 백오프 후 Range 1회.
+ * 예전엔 HEAD 가 응답 없이 끝나면(순단·8초 초과) 재시도 없이 FAIL 이었다 — HEAD 의 무응답도 '첫 실패'로 보고
+ * 다른 점검과 같이 한 번 더 확인한다. 4xx 와 text/html 은 다시 해도 같으므로 바로 확정한다.
+ */
+export async function checkInstallFile(io: {
+  head: () => Promise<{ status: number; contentType: string }>;
+  range: () => Promise<FileRangeProbe>;
+  /** 백오프를 기다린다. 예산이 모자라 재시도하지 않으면 false. */
+  waitForRetry: () => Promise<boolean>;
+}): Promise<InstallFileResult> {
+  let headError = '';
+  let probe: FileRangeProbe | null = null;
+  try {
+    const head = await io.head();
+    if (head.status === 200 || head.status === 206) {
+      // 200 + text/html 은 CDN·웹서버가 없는 파일에 오류/폴백 페이지를 준 것이다.
+      return isHtml(head.contentType)
+        ? { status: 0, note: `파일이 아닌 응답 (HTTP ${head.status}, Content-Type: ${head.contentType})` }
+        : { status: head.status, note: '' };
+    }
+  } catch (e) {
+    headError = `HEAD 응답 없음: ${String((e as Error)?.message ?? e).split('\n')[0].slice(0, 60)}`;
+  }
+  // HEAD 를 막는 CDN(405/403)일 수 있어 Range 로 재확인한다.
+  if (!headError) probe = await io.range();
+  if (probe && probe.status !== 0 && probe.status < 500) return judgeFileRange(probe);
+
+  const first = probe ? statusLabel(probe.status) : 'HEAD 응답 없음';
+  if (!(await io.waitForRetry())) {
+    return {
+      status: probe?.status ?? 0,
+      note: [probe?.note, headError, '재시도 생략(예산 부족)'].filter(Boolean).join(' · '),
+      retrySkipped: 'budget',
+    };
+  }
+  const r = judgeFileRange(await io.range());
+  if (r.status === 200 || r.status === 206) return { ...r, recoveredFrom: first };
+  return { ...r, note: [r.note, headError].filter(Boolean).join(' · ') };
+}
+
+// ── STEP5 이미지 수집 커버리지 ──────────────────────────────────
+/**
+ * 메인 화면은 정상인데 확인할 이미지가 하나도 없는지. API·설치 파일은 0건이면 WARN 인데 이미지만 조용히 지나갔다.
+ * 콘텐츠가 이미 FAIL 이면 같은 원인이라 겹쳐 올리지 않고, 읽기 자체가 실패한 경우(null)는 'DOM 이미지 속성 읽기 실패'가 맡는다.
+ */
+export const isImageCoverageMissing = (s: { contentOk: boolean; ownDomImages: number | null }): boolean =>
+  s.contentOk && s.ownDomImages === 0;

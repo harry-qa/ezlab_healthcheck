@@ -22,7 +22,7 @@ const QUIET_MS = 3000;
 const WAIT_MAX_MS = 10000;
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-// 아래 두 정규식은 tests/ezlab.spec.ts 의 OWN_HOST_RE·BEACON_RE 와 같아야 한다(본체를 고치면 여기도 고친다).
+// 아래 두 정규식은 tests/judgment-rules.ts 의 OWN_HOST_RE·BEACON_RE 와 같아야 한다(본체를 고치면 여기도 고친다).
 // 이 스크립트는 .mjs 단독 실행이라 TS 본체를 import 하지 않는다.
 const OWN_HOST_RE = /^(([a-z0-9-]+\.)*ezlab\.im|([a-z0-9-]+\.)*ezdown\.kr)$/i;
 const BEACON_RE = /(google-analytics\.com|analytics\.google\.com|\/g\/collect|\/collect\?|\/ccm\/collect|doubleclick\.net|googlesyndication\.com\/pagead|googleads\.g\.doubleclick|onetag\.co\.kr\/(log|collect|track))/i;
@@ -44,7 +44,7 @@ if (policy === 'on') {
   await page.route('**/*', async route => {
     const req = route.request();
     const url = req.url();
-    if (BEACON_RE.test(url)) return route.abort('blockedbyclient').catch(() => {});
+    if (BEACON_RE.test(url) && !isOwnHost(url)) return route.abort('blockedbyclient').catch(() => {});
     if (isOwnHost(url)) {
       return route.continue({ headers: { ...req.headers(), 'X-Ezlab-Healthcheck': '1' } }).catch(() => {});
     }
