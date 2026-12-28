@@ -33,6 +33,11 @@ import {
   isNavigationAbort,
   judgeApiWait,
   countRecoverySignals,
+  BEACON_RE,
+  isBlockedBeacon,
+  checkInstallFile,
+  isImageCoverageMissing,
+  type FileRangeProbe,
   API_QUIET_MS,
   API_WAIT_MAX_MS,
   REPORT_SAFETY_MS,
@@ -63,21 +68,29 @@ function judgeImage(status: number, contentType: string, contentRange: string, b
   return { ok: true, note: '' };
 }
 
-/** 설치 파일 Range 프로브 판정 (본체 STEP4-1 과 동일 규칙) */
-function judgeFileProbe(probe: { status: number; contentRange: string; bytes: number; note: string; contentType?: string }) {
-  const rangeOk = /^bytes\s+0-0\/\d+/i.test(probe.contentRange);
-  if (probe.status === 206 && rangeOk && probe.bytes === 1) return { status: 206, pass: true };
-  if (probe.status === 206) return { status: 0, pass: false };
-  if (probe.status === 200 && /^text\/html/i.test(probe.contentType ?? '')) return { status: 0, pass: false };
-  return { status: probe.status, pass: probe.status === 200 };
+/** 설치 파일 확인을 가짜 응답으로 돌린다 — 규칙은 본체가 쓰는 checkInstallFile 그대로다 */
+type HeadFake = { status: number; contentType?: string } | Error;
+async function runFileCheck(head: HeadFake, ranges: Partial<FileRangeProbe>[] = [], budgetOk = true) {
+  const calls: string[] = [];
+  const queue = [...ranges];
+  const result = await checkInstallFile({
+    head: async () => {
+      calls.push('head');
+      if (head instanceof Error) throw head;
+      return { contentType: '', ...head };
+    },
+    range: async () => {
+      calls.push('range');
+      const next = queue.shift();
+      if (!next) throw new Error('예상보다 Range 요청이 많음');
+      return { status: 0, contentRange: '', contentType: '', bytes: 0, note: '', ...next };
+    },
+    waitForRetry: async () => { calls.push('wait'); return budgetOk; },
+  });
+  return { ...result, pass: result.status === 200 || result.status === 206, calls: calls.join('>') };
 }
-
-/** 설치 파일 HEAD 판정 (본체 STEP4-1 과 동일 규칙) — 200/206 이라도 HTML 이면 파일이 아니다 */
-function judgeFileHead(status: number, contentType: string) {
-  if ((status === 200 || status === 206) && /^text\/html/i.test(contentType)) return { pass: false, needProbe: false };
-  if (status === 200 || status === 206) return { pass: true, needProbe: false };
-  return { pass: false, needProbe: true };
-}
+const RANGE_OK = { status: 206, contentRange: 'bytes 0-0/52428800', bytes: 1 };
+const HEAD_TIMEOUT = new Error('apiRequestContext.head: Timeout 8000ms exceeded.\nCall log: ...');
 
 const B = 'https://ezlab.im';
 
@@ -135,36 +148,79 @@ test.describe('이미지 판정', () => {
   });
 });
 
-test.describe('설치 파일 Range 프로브 판정', () => {
-  test('206 + bytes 0-0/N + 1바이트 수신 → 정상', () => {
-    expect(judgeFileProbe({ status: 206, contentRange: 'bytes 0-0/52428800', bytes: 1, note: '' }).pass).toBe(true);
+test.describe('설치 파일 확인', () => {
+  const cases: [string, HeadFake, Partial<FileRangeProbe>[], boolean, string][] = [
+    ['HEAD 200 → 바로 통과', { status: 200, contentType: 'application/octet-stream' }, [], true, 'head'],
+    ['HEAD 200 + text/html → 바로 실패', { status: 200, contentType: 'text/html' }, [], false, 'head'],
+    ['HEAD 405 → Range 로 재확인', { status: 405 }, [RANGE_OK], true, 'head>range'],
+    ['HEAD 403 + Range 403 → 재시도 없이 실패', { status: 403 }, [{ status: 403 }], false, 'head>range'],
+    ['HEAD 404 + Range 404 → 재시도 없이 실패', { status: 404 }, [{ status: 404 }], false, 'head>range'],
+    ['Range 무시 200 → 통과(존재 확인)', { status: 405 }, [{ status: 200 }], true, 'head>range'],
+    ['Range 무시 200 + text/html → 실패', { status: 405 }, [{ status: 200, contentType: 'text/html; charset=utf-8' }], false, 'head>range'],
+    ['206 + Content-Range 없음 → 실패', { status: 405 }, [{ status: 206, bytes: 1 }], false, 'head>range'],
+    ['206 + 0바이트 → 실패', { status: 405 }, [{ ...RANGE_OK, bytes: 0 }], false, 'head>range'],
+    ['206 + 2바이트 → 실패(Range 를 지키지 않음)', { status: 405 }, [{ ...RANGE_OK, bytes: 2 }], false, 'head>range'],
+    ['HEAD 503 + Range 504 → 1회 재시도로 회복', { status: 503 }, [{ status: 504 }, RANGE_OK], true, 'head>range>wait>range'],
+    ['HEAD 503 + Range 2회 실패 → 실패', { status: 503 }, [{ status: 0 }, { status: 504 }], false, 'head>range>wait>range'],
+    ['HEAD 무응답 → 1회 재시도로 회복', HEAD_TIMEOUT, [RANGE_OK], true, 'head>wait>range'],
+    ['HEAD 무응답 + Range 무응답 → 실패', HEAD_TIMEOUT, [{ status: 0, note: '타임아웃' }], false, 'head>wait>range'],
+    ['HEAD 무응답 + Range 403 → 실패', HEAD_TIMEOUT, [{ status: 403 }], false, 'head>wait>range'],
+  ];
+  for (const [desc, head, ranges, pass, calls] of cases) {
+    test(desc, async () => {
+      const r = await runFileCheck(head, ranges);
+      expect(r.pass).toBe(pass);
+      expect(r.calls).toBe(calls);
+      expect(!!r.recoveredFrom).toBe(pass && calls.includes('wait')); // 재시도로 살아난 것만 회복으로 남긴다
+    });
+  }
+  test('무응답 회복은 최초 실패를, 최종 실패는 HEAD 오류 첫 줄을 남긴다', async () => {
+    expect((await runFileCheck(HEAD_TIMEOUT, [RANGE_OK])).recoveredFrom).toBe('HEAD 응답 없음');
+    const failed = await runFileCheck(HEAD_TIMEOUT, [{ status: 0, note: '타임아웃' }]);
+    expect(failed.note).toBe('타임아웃 · HEAD 응답 없음: apiRequestContext.head: Timeout 8000ms exceeded.');
   });
-  test('206 + Content-Range 없음 → 실패', () => {
-    expect(judgeFileProbe({ status: 206, contentRange: '', bytes: 1, note: '' }).pass).toBe(false);
+  test('예산이 모자라면 재시도하지 않고 최초 실패로 확정한다', async () => {
+    const noHead = await runFileCheck(HEAD_TIMEOUT, [], false);
+    expect(noHead).toMatchObject({ status: 0, retrySkipped: 'budget', calls: 'head>wait' });
+    const range504 = await runFileCheck({ status: 503 }, [{ status: 504 }], false);
+    expect(range504).toMatchObject({ status: 504, retrySkipped: 'budget', calls: 'head>range>wait' });
   });
-  test('206 + 수신 바이트 0 → 실패 (파일 존재를 확인한 게 아님)', () => {
-    expect(judgeFileProbe({ status: 206, contentRange: 'bytes 0-0/52428800', bytes: 0, note: '' }).pass).toBe(false);
+});
+
+test.describe('이미지 수집 커버리지', () => {
+  test('화면은 정상인데 확인할 이미지가 0개 → WARN', () => {
+    expect(isImageCoverageMissing({ contentOk: true, ownDomImages: 0 })).toBe(true);
   });
-  test('Range 무시하고 200 → 연결 중단 후 실패 취급 안 함(200은 존재 확인)', () => {
-    expect(judgeFileProbe({ status: 200, contentRange: '', bytes: 0, note: 'Range 무시(전체 응답) — 연결 중단' }).pass).toBe(true);
+  test('이미지가 있거나, 콘텐츠가 이미 FAIL 이거나, 읽기에 실패했으면 올리지 않는다', () => {
+    expect(isImageCoverageMissing({ contentOk: true, ownDomImages: 1 })).toBe(false);
+    expect(isImageCoverageMissing({ contentOk: false, ownDomImages: 0 })).toBe(false);
+    expect(isImageCoverageMissing({ contentOk: true, ownDomImages: null })).toBe(false);
   });
-  test('206 + 2바이트 수신 → 실패 (서버가 Range를 지키지 않음)', () => {
-    expect(judgeFileProbe({ status: 206, contentRange: 'bytes 0-0/52428800', bytes: 2, note: '' }).pass).toBe(false);
+});
+
+test.describe('분석·광고 수집 차단 대상', () => {
+  test('제3자 수집 주소는 막는다', () => {
+    for (const u of [
+      'https://www.google-analytics.com/g/collect?v=2',
+      'https://region1.analytics.google.com/g/collect?v=2',
+      'https://stats.g.doubleclick.net/j/collect?t=dc',
+      'https://onetag.co.kr/log?x=1',
+    ]) expect(isBlockedBeacon(u), u).toBe(true);
   });
-  test('403 → 실패', () => {
-    expect(judgeFileProbe({ status: 403, contentRange: '', bytes: 0, note: '' }).pass).toBe(false);
+  test('자사 주소는 패턴에 걸려도 막지 않는다', () => {
+    for (const u of ['https://ezlab.im/api/collect?x=1', 'https://api.ezlab.im/g/collect', 'https://ezdown.kr/collect?a=1']) {
+      expect(isBlockedBeacon(u), u).toBe(false);
+    }
   });
-  test('Range 무시 200 인데 text/html → 실패 (없는 파일에 오류·폴백 페이지)', () => {
-    expect(judgeFileProbe({ status: 200, contentRange: '', bytes: 0, note: '', contentType: 'text/html; charset=utf-8' }).pass).toBe(false);
+  test('렌더에 필요한 로더와, 자사 흉내 도메인은 구분한다', () => {
+    expect(isBlockedBeacon('https://www.googletagmanager.com/gtag/js?id=G-1')).toBe(false);
+    expect(isBlockedBeacon('https://ezlab.im.evil.com/collect?x=1')).toBe(true);
   });
-  test('HEAD 200 + application/octet-stream → 통과', () => {
-    expect(judgeFileHead(200, 'application/octet-stream')).toEqual({ pass: true, needProbe: false });
-  });
-  test('HEAD 200 + text/html → 실패, Range 재확인 없이 확정', () => {
-    expect(judgeFileHead(200, 'text/html')).toEqual({ pass: false, needProbe: false });
-  });
-  test('HEAD 405 → Range 로 재확인', () => {
-    expect(judgeFileHead(405, '')).toEqual({ pass: false, needProbe: true });
+  test('probe 스크립트의 차단·자사 규칙이 본체와 같다', () => {
+    const probe = fs.readFileSync('scripts/probe_api_wait.mjs', 'utf-8');
+    expect(probe).toContain(`const BEACON_RE = ${BEACON_RE};`);
+    expect(probe).toContain(`const OWN_HOST_RE = ${OWN_HOST_RE};`);
+    expect(probe).toContain('BEACON_RE.test(url) && !isOwnHost(url)');
   });
 });
 
@@ -1035,20 +1091,6 @@ test.describe('인증서 재시도 판정', () => {
       expect(isConnTimeout(msg)).toBe(expected);
     });
   }
-});
-
-// ── 설치 파일 Range 프로브 재시도 ──────────────────────────────────
-// Range 요청에 한해 5xx·응답없음(0)만 재시도, 4xx는 즉시 확정 (본체 STEP4-1과 동일).
-test.describe('설치 파일 Range 재시도 조건', () => {
-  const probeRetryable = (status: number) => status === 0 || status >= 500;
-  test('프로브 504·응답없음 → 재시도', () => {
-    expect(probeRetryable(504)).toBe(true);
-    expect(probeRetryable(0)).toBe(true);
-  });
-  test('프로브 403·404 → 즉시 확정', () => {
-    expect(probeRetryable(403)).toBe(false);
-    expect(probeRetryable(404)).toBe(false);
-  });
 });
 
 // ── 크롤 네비 재시도 ───────────────────────────────────────────────
