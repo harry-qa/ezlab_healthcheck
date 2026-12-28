@@ -153,3 +153,54 @@ export function toolCollectionGaps(
  */
 export const isNavigationAbort = (errorText: string): boolean =>
   /ERR_ABORTED|NS_BINDING_ABORTED|NS_ERROR_ABORT|\bcancell?ed\b/i.test(errorText ?? '');
+
+// ── 시간 예산 ───────────────────────────────────────────────────
+// 본체와 판정 테스트가 같은 값을 쓴다(따로 적어 두면 한쪽만 바뀐다). ab-network-policy.yml 의 BUDGET_SEC 도 같이 고친다.
+// 2026-12-28: 8.5분 → 11분. 12/24 도구 페이지가 36 → 40개로 늘며 런 중앙값이 501초가 돼 510초 예산에 닿았고,
+// 그 뒤 186런 중 78런의 링크 전수조사가 잘렸다. 잘린 런의 필요 시간 추정치는 중앙 536초 · 최대 582초다.
+/** 이 시점을 넘기면 '새 작업'을 시작하지 않는다. */
+export const REPORT_SAFETY_MS = 11 * 60 * 1000;
+/** 테스트 전체 하드 타임아웃. 예산과의 차이(2분)는 증거 생성·리포트 저장 여유다. 워크플로 단계 제한(20분)보다 짧아야 한다. */
+export const TEST_TIMEOUT_MS = 13 * 60 * 1000;
+
+// ── STEP2 API 수집 대기 ─────────────────────────────────────────
+// 예전엔 networkidle 8초 + 고정 2초였는데, 광고·분석 태그 때문에 networkidle 은 2,760회 중 1회만 성립해
+// 사실상 언어당 10초 고정 대기였다. 우리가 볼 것은 자사 API 뿐이므로 자사 API 가 조용해졌는지만 본다.
+/**
+ * 자사 API 요청·응답이 이 시간 동안 없으면 수집이 끝난 것으로 본다. 실측 최대 간격은 0.3초지만(2026-12-28 로컬 8회)
+ * CI 는 로컬보다 느려 여유를 크게 둔다. 이보다 오래 쉬었다 시작하는 API 는 놓친다 — apiObservation 의
+ * maxIdleGapMs 가 이 값에 가까워지면 늘려야 한다.
+ */
+export const API_QUIET_MS = 3000;
+/** 대기 상한 — 예전 대기(8초 + 2초)와 같다. 조용해지지 않으면 예전과 똑같이 기다린다. */
+export const API_WAIT_MAX_MS = 10000;
+
+/**
+ * 'resolved' = 수집 끝 · 'timeout' = 상한 도달 · 'waiting' = 더 기다린다.
+ * load 전이거나, 요청이 한 건도 없었거나, 응답을 기다리는 요청이 있으면 조용한 것으로 보지 않는다.
+ */
+export function judgeApiWait(s: {
+  elapsedMs: number;
+  sinceLoadMs: number | null;       // load 이벤트 전이면 null
+  requests: number;
+  inFlight: number;
+  sinceActivityMs: number;          // 마지막 자사 API 요청·응답 이후 경과
+}): 'waiting' | 'resolved' | 'timeout' {
+  if (s.sinceLoadMs !== null && s.sinceLoadMs >= API_QUIET_MS
+      && s.requests > 0 && s.inFlight === 0 && s.sinceActivityMs >= API_QUIET_MS) return 'resolved';
+  return s.elapsedMs >= API_WAIT_MAX_MS ? 'timeout' : 'waiting';
+}
+
+/**
+ * 간헐 회복이 '서로 다른 신호' 몇 개인지. 지문이 같으면 하나이고, 동시에 보낸 묶음(group)에서 함께 회복한 것도 하나다 —
+ * 짧은 순단 한 번에 같이 걸린 요청들이라, 지문 수로만 세면 순단 한 번이 '오리진 불안정' WARN 이 된다.
+ */
+export function countRecoverySignals(items: readonly { fingerprint: string; group?: string }[]): number {
+  let clusters: Set<string>[] = [];
+  for (const it of items) {
+    const keys = [`f:${it.fingerprint}`, ...(it.group ? [`g:${it.group}`] : [])];
+    const linked = clusters.filter(c => keys.some(k => c.has(k)));
+    clusters = [...clusters.filter(c => !linked.includes(c)), new Set([...keys, ...linked.flatMap(c => [...c])])];
+  }
+  return clusters.length;
+}
