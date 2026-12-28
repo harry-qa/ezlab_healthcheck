@@ -24,6 +24,11 @@ import {
   toolCollectionGaps,
   visibleTextFromHtml,
   isNavigationAbort,
+  judgeApiWait,
+  countRecoverySignals,
+  API_WAIT_MAX_MS,
+  REPORT_SAFETY_MS,
+  TEST_TIMEOUT_MS,
 } from './judgment-rules';
 
 const SCREENSHOT_DIR = 'test-results/screenshots';
@@ -126,9 +131,9 @@ function checkCertExpiry(
 
 // request 픽스처는 더 이상 쓰지 않는다 — 자사 요청은 식별 헤더가 붙은 page.request로 통일했다.
 test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) => {
-  // 전체 하드 타임아웃. 재시도 예산은 이 값이 아니라 REPORT_SAFETY_MS(510s)를 기준으로 잰다 —
-  // 510~600s 구간은 증거 생성·리포트 저장 여유로 남긴다.
-  test.setTimeout(600000);
+  // 전체 하드 타임아웃. 재시도 예산은 이 값이 아니라 REPORT_SAFETY_MS 를 기준으로 잰다 —
+  // 둘 사이 구간은 증거 생성·리포트 저장 여유로 남긴다. 값은 judgment-rules.ts 에 있다.
+  test.setTimeout(TEST_TIMEOUT_MS);
 
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -356,7 +361,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     return `${key}|${errorClassOf(r)}`;
   }
 
-  // STEP2 대기가 API를 자르는지 확인하기 위한 순수 관측 기록 (판정에 쓰지 않는다)
+  // STEP2 대기가 API를 자르는지 확인하기 위한 관측 기록 (PASS·FAIL 판정에는 쓰지 않는다)
   type ApiObservation = {
     lang: string;
     requests: number; responses: number; failed: number;
@@ -365,8 +370,11 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     lastRequestMs: number | null;
     lastSettledMs: number | null;
     inFlightAtWaitEnd: number;           // 대기 종료 '시점'에 고정
-    networkIdle: 'not-run' | 'resolved' | 'timeout' | 'error';  // 대기가 실행되지 않으면 not-run
-    gotoMs: number; networkIdleWaitMs: number; settleWaitMs: number; totalMs: number;
+    // 자사 API 대기 결과(judgeApiWait). 과거 리포트와 비교할 수 있게 필드 이름은 그대로 둔다. 대기 전이면 not-run
+    networkIdle: 'not-run' | 'resolved' | 'timeout';
+    loadMs: number | null;               // load 이벤트 시각. 대기가 끝날 때까지 안 왔으면 null
+    maxIdleGapMs: number;                // 응답 대기 중인 요청이 없는 상태에서 다음 요청까지 가장 길게 쉰 시간 — API_QUIET_MS 여유 확인용
+    gotoMs: number; networkIdleWaitMs: number; totalMs: number;
     navStartedAt: number;                // 이 언어의 navigation 시작 시각 (상대 시각 계산 기준)
   };
   let apiObservation: ApiObservation[] = [];
@@ -387,9 +395,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   const testStartTime = Date.now();
   // 크롤은 실행 순서상 마지막이라 '남은 예산 전부'를 쓴다. 별도 마감 상수를 두지 않고
   // 전체 안전 예산(REPORT_SAFETY_MS)에서 끝낸다 — 핵심 검사는 이미 앞에서 끝나 있다.
-  const REPORT_SAFETY_MS  = 8.5 * 60 * 1000; // 이 시점을 넘기면 '신규' 반복 항목을 스킵
 
-  // 전체 test 타임아웃(10분)에 걸리면 report-status.json이 아예 안 써지고 런이 UNKNOWN으로 잡혀
+  // 전체 test 타임아웃(TEST_TIMEOUT_MS)에 걸리면 report-status.json이 아예 안 써지고 런이 UNKNOWN으로 잡혀
   // Slack 알림까지 나간다 — 사이트는 멀쩡한데 헬스체크가 스스로 장애를 만드는 셈이다.
   // 주의: 이 가드는 '새 작업의 시작'만 막을 뿐 진행 중인 await를 중단하지 못하므로
   // 실행시간 상한도, 리포트 저장도 보장하지 않는다(멈춘 await 하나가 전체 타임아웃까지 끌고 갈 수 있다).
@@ -420,6 +427,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // 임계치를 넘기지만 실제로 흔들린 경로는 하나다 — 서로 다른 경로가 같이 흔들릴 때만 오리진 신호로 본다.
   const INTERMITTENT_WARN_THRESHOLD = 2; // '서로 다른 지문 수' 기준
   const intermittentRecoveries: FailRecord[] = [];
+  // 동시에 보낸 묶음에서 나온 회복 — 순단 한 번이 여러 지문으로 세이지 않게 묶음 이름을 달아 둔다(countRecoverySignals).
+  const recoveryGroups = new Map<FailRecord, string>();
 
   // ── 실패 경로 재시도 정책 ────────────────────────────────────────
   // 전 요청 공통: 성공·4xx는 즉시 확정하고, 5xx·응답없음(0)만 점진 백오프(2s → 4s)로 재시도한다.
@@ -443,17 +452,17 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   };
 
   // ── 재시도 예산 게이트 ──────────────────────────────────────────
-  // 재시도 '시작 전'에 [경과 + 백오프 + 요청 timeout]이 안전 예산(REPORT_SAFETY_MS, 510s) 안에
+  // 재시도 '시작 전'에 [경과 + 백오프 + 요청 timeout]이 안전 예산(REPORT_SAFETY_MS) 안에
   // 끝나는지 확인한다. 부족하면 재시도를 생략하고 최초 실패로 확정하며 retrySkipped: 'budget'을 남긴다.
   //
-  // 기준을 전체 타임아웃(600s)이 아니라 510s로 두는 이유: 재시도가 510s를 넘겨 이어지면 그 뒤의
-  // 검사들이 예산 가드에 걸려 통째로 스킵되고 coverageComplete=false 가 된다. 510~600s 구간은
+  // 기준을 전체 타임아웃이 아니라 안전 예산으로 두는 이유: 재시도가 예산을 넘겨 이어지면 그 뒤의
+  // 검사들이 예산 가드에 걸려 통째로 스킵되고 coverageComplete=false 가 된다. 예산 이후 구간은
   // 증거 생성·리포트 저장 여유로 남긴다.
   //
   // 한계(중요): 이 게이트가 통제하는 것은 '재시도 경로'뿐이다. 최초 요청·스크린샷·증거 생성 같은
   // 다른 await는 통제하지 못하며, 그중 하나가 멈추면 전체 타임아웃까지 끌려가 리포트·증거 저장이
   // 실패할 수 있다. DOM 이미지 getAttribute()는 별도 2초 제한으로 방어하지만 모든 await가 그런 것은 아니다.
-  // 즉 이 게이트는 '리포트 저장 보장'이 아니라 '재시도가 510s 이후까지 이어지지 않게 하는' 제한이다.
+  // 즉 이 게이트는 '리포트 저장 보장'이 아니라 '재시도가 예산 이후까지 이어지지 않게 하는' 제한이다.
   const retryBudgetOk = (backoffMs: number, requestTimeoutMs: number) =>
     Date.now() - testStartTime + backoffMs + requestTimeoutMs <= REPORT_SAFETY_MS;
 
@@ -980,7 +989,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     try {
       for (const lang of languages) {
         // STEP1·2도 예산 가드를 둔다. 오리진 지연으로 초반 스텝이 밀리면 최종 report-status.json
-        // 저장 전에 전체 타임아웃(10분)에 걸려 런이 UNKNOWN으로 잡히고 Slack 오탐이 난다 —
+        // 저장 전에 전체 타임아웃에 걸려 런이 UNKNOWN으로 잡히고 Slack 오탐이 난다 —
         // 사이트는 멀쩡한데 헬스체크가 스스로 장애를 만드는 것. 예산 초과 시 자진 종료해 리포트 저장 여유를 남긴다.
         if (budgetHit('STEP1·서버')) { console.log('[SKIP][서버] 시간 예산 초과 — 이후 언어 건너뜀'); break; }
         await test.step(`[서버][${lang}] 응답 확인`, async () => {
@@ -1141,8 +1150,9 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     page.on('response', onResponse);
     page.on('requestfailed', onRequestFailed);
 
-    // ── 순수 관측자 (판정에 영향 없음) ───────────────────────────────
-    // 현재 대기(networkidle 8s + 고정 2s)가 API를 자르고 있는지 확인할 근거를 모은다.
+    // ── 관측자 (PASS·FAIL 판정에는 쓰지 않는다) ───────────────────────────────
+    // 현재 대기(자사 API 가 조용해질 때까지, 상한 있음)가 API를 자르고 있는지 확인할 근거를 모은다.
+    // 요청 수·미응답 수는 아래 대기의 종료 조건으로도 쓴다.
     // apiRecords 는 쿼리를 뗀 URL로 중복 제거하므로 '원시 요청 수'와 직접 비교할 수 없다
     // → 언어별 원시 건수와 METHOD+정규화 URL 집합을 따로 기록한다.
     //
@@ -1155,7 +1165,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
         o = { lang, requests: 0, responses: 0, failed: 0, endpoints: [],
               firstRequestMs: null, lastRequestMs: null, lastSettledMs: null,
               inFlightAtWaitEnd: 0, networkIdle: 'not-run',
-              gotoMs: 0, networkIdleWaitMs: 0, settleWaitMs: 0, totalMs: 0, navStartedAt: 0 };
+              loadMs: null, maxIdleGapMs: 0,
+              gotoMs: 0, networkIdleWaitMs: 0, totalMs: 0, navStartedAt: 0 };
         apiObs.set(lang, o);
       }
       return o;
@@ -1177,10 +1188,13 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
 
     const observeReq = (req: import('@playwright/test').Request) => {
       if (!currentLang || !isOwnApi(req)) return;
-      reqLang.set(req, currentLang);
       const o = obsOfLang(currentLang);
-      o.requests++;
       const t = relTo(o);
+      if (o.lastRequestMs !== null && ![...reqLang.values()].includes(currentLang)) {
+        o.maxIdleGapMs = Math.max(o.maxIdleGapMs, t - Math.max(o.lastRequestMs, o.lastSettledMs ?? 0));
+      }
+      reqLang.set(req, currentLang);
+      o.requests++;
       if (o.firstRequestMs === null) o.firstRequestMs = t;
       o.lastRequestMs = t;
       if (!endpointSet.has(currentLang)) endpointSet.set(currentLang, new Set());
@@ -1215,7 +1229,6 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
           // networkidle을 진입 조건으로 걸면 자산 하나가 안 끝날 때 20초를 통째로 날리고
           // 그 언어의 API 수집이 0건이 된다. → 진입은 domcontentloaded로 확정하고,
           // XHR을 긁어모으기 위한 안정화 대기만 별도로 짧게 준다(실패해도 그냥 진행).
-          // (대기 구조·시간은 변경하지 않는다 — 아래 시각 기록은 계측일 뿐이다)
           const tNav = Date.now();
           navigationStartedAt = tNav;
           o.navStartedAt = tNav;
@@ -1223,19 +1236,30 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
           o.gotoMs = Date.now() - tNav;
           await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
           const tIdle = Date.now();
-          // 예외를 전부 timeout 으로 뭉치지 않는다 — 타임아웃과 그 밖의 오류를 구분해 기록한다.
-          await page.waitForLoadState('networkidle', { timeout: 8000 })
-            .then(() => { o.networkIdle = 'resolved'; })
-            .catch((e: Error) => { o.networkIdle = /Timeout/i.test(e?.message ?? '') ? 'timeout' : 'error'; });
+          const inFlightNow = () => [...reqLang.values()].filter(l => l === lang).length;
+          let loadedAt: number | null = null;
+          // 기다리지 않고 시각만 받아 둔다. load 가 안 끝나면 아래 루프가 상한에서 끝낸다.
+          void page.waitForLoadState('load', { timeout: API_WAIT_MAX_MS })
+            .then(() => { loadedAt = Date.now(); o.loadMs = loadedAt - tNav; }, () => {});
+          for (;;) {
+            const now = Date.now();
+            const lastActivityAt = tNav + Math.max(o.lastRequestMs ?? 0, o.lastSettledMs ?? 0);
+            const state = judgeApiWait({
+              elapsedMs: now - tIdle,
+              sinceLoadMs: loadedAt === null ? null : now - loadedAt,
+              requests: o.requests,
+              inFlight: inFlightNow(),
+              sinceActivityMs: now - lastActivityAt,
+            });
+            if (state !== 'waiting') { o.networkIdle = state; break; }
+            await page.waitForTimeout(100);
+          }
           o.networkIdleWaitMs = Date.now() - tIdle;
-          const tSettle = Date.now();
-          await page.waitForTimeout(2000);
-          o.settleWaitMs = Date.now() - tSettle;
           // 대기 종료 '시점'의 미응답 수를 고정한다(이후 늦게 도착하는 응답은 카운터에만 반영).
-          o.inFlightAtWaitEnd = [...reqLang.values()].filter(l => l === lang).length;
+          o.inFlightAtWaitEnd = inFlightNow();
           o.totalMs = Date.now() - tNav;
           console.log(`[INFO][${lang}] 페이지 탐색 완료, API 수집 중... `
-            + `(goto ${o.gotoMs}ms · idle ${o.networkIdleWaitMs}ms/${o.networkIdle} · 고정 ${o.settleWaitMs}ms `
+            + `(goto ${o.gotoMs}ms · API 대기 ${o.networkIdleWaitMs}ms/${o.networkIdle} · 최대 공백 ${o.maxIdleGapMs}ms `
             + `· 요청 ${o.requests} 응답 ${o.responses} 실패 ${o.failed} 미응답 ${o.inFlightAtWaitEnd})`);
         } catch {
           o.totalMs = navigationStartedAt ? Date.now() - navigationStartedAt : 0;
@@ -1376,9 +1400,11 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   const imgActiveVerified = new Set<string>(); // requestUrl 기준
 
   // 네트워크 관찰 구간 상수 — 고정하지 않으면 실행마다 lazy 이미지 커버리지가 달라진다.
-  // 언어당 최대 4초(= load 3s + 안정화 1s), 4개 언어로 최대 16초 추가. 8.5분 예산 안에 든다.
+  // 언어당 최대 4초(= load 3s + 안정화 1s), 4개 언어로 최대 16초 추가.
   const IMG_LOAD_WAIT_MS = 3000; // load 이벤트 최대 대기
   const IMG_SETTLE_MS    = 1000; // lazy·CSS 배경 요청 흡수용 안정화
+  // DOM 이미지를 한 건씩 요청하면 첫 언어에서만 약 40초가 든다. 이미지 프록시가 간헐 504 를 내던 곳이라 영상(6)보다 적게 묶는다.
+  const IMG_VERIFY_CONCURRENCY = 4;
 
   const obsOf = (assetUrl: string): ImgObs => {
     let o = imgObservations.get(assetUrl);
@@ -1443,7 +1469,8 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // 능동 검증 — requestUrl 단위로 1회만. 이미지 프록시의 간헐 504·타임아웃 오탐을 막기 위해
   // 5xx·응답없음(0)만 2초 후 1회 재시도한다. 4xx(권한·존재)와 정상 응답의 Content-Type·본문
   // 이상은 재시도로 달라지지 않으므로 즉시 확정한다.
-  async function verifyImage(assetUrl: string, requestUrl: string, source: string) {
+  // group: 다른 이미지와 동시에 보낼 때의 묶음 이름 (recoveryGroups 참고)
+  async function verifyImage(assetUrl: string, requestUrl: string, source: string, group?: string) {
     if (imgActiveVerified.has(requestUrl)) return;
     imgActiveVerified.add(requestUrl);
     const o = obsOf(assetUrl);
@@ -1457,12 +1484,14 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
         const first = result;
         result = await fetchImageOnce(requestUrl, source);
         if (result.ok) {
-          intermittentRecoveries.push({
+          const recovery: FailRecord = {
             step: 'STEP6·이미지', type: '이미지', lang: [...o.langs].join(',') || '-', url: assetUrl,
             status: 200, responseTime: 0,
             symptom: `이미지 간헐 실패 후 재시도 회복 (최초 ${first.status === 0 ? '응답 없음' : `HTTP ${first.status}`})`,
             timestamp: kstNow(), severity: 'INFO',
-          });
+          };
+          intermittentRecoveries.push(recovery);
+          if (group) recoveryGroups.set(recovery, group);
         }
       }
     }
@@ -1702,6 +1731,25 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
           await collectToolUrlsFromPage();
 
           // 3층: DOM <img src> — 네트워크로 요청되지 않은 지연 로딩 이미지 보완.
+          // 응답 확인만 먼저 묶어서 끝낸다. 판정·증거·읽기 실패 처리는 아래 순회가 그대로 맡고, 이미 확인한 주소는
+          // verifyImage 가 건너뛴다. 여기서 못 읽거나 예산에 걸려 남은 이미지는 아래에서 예전처럼 한 건씩 확인한다.
+          const domSrcs = await page.locator('img')
+            .evaluateAll(els => els.map(e => e.getAttribute('src') ?? '')).catch(() => [] as string[]);
+          const toVerify = new Map<string, string>(); // requestUrl → 원본 자산
+          for (const src of domSrcs) {
+            if (!src || src.startsWith('data:') || src.startsWith('blob:')) continue;
+            const { fetchUrl, displayUrl } = normalizeImageUrl(src, baseUrl);
+            if (isOwnHost(fetchUrl) && !imgActiveVerified.has(fetchUrl)) toVerify.set(fetchUrl, displayUrl);
+          }
+          const verifyQueue = [...toVerify];
+          for (let i = 0; i < verifyQueue.length && !outOfBudget(); i += IMG_VERIFY_CONCURRENCY) {
+            await Promise.all(verifyQueue.slice(i, i + IMG_VERIFY_CONCURRENCY).map(([fetchUrl, displayUrl]) => {
+              const o = obsOf(displayUrl); // 회복 기록이 언어를 읽으므로 요청 전에 채운다
+              o.langs.add(lang);
+              o.referencePages.add(targetUrl);
+              return verifyImage(displayUrl, fetchUrl, 'dom', `이미지-${lang}-${i}`);
+            }));
+          }
           const images = await page.locator('img').all();
           console.log(`[INFO][${lang}] DOM 이미지 ${images.length}개 · 메타 이미지 ${metaImgs.length}개 · 네트워크 실패 ${netFailureCount}건`);
           const domReadErrors: string[] = [];
@@ -2381,7 +2429,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     }));
     console.log(`[INFO] STEP 4 대상 서비스 페이지 ${toolTargets.length}개 자동 수집: ${toolTargets.map(t => t.name).join(', ')}`);
     for (const target of toolTargets) {
-      // 도구 8개 × 4개 언어로 대상이 32개(2026-11 기준) — 사이트가 느린 날 전체 타임아웃(10분)을 넘겨
+      // 도구 8개 × 4개 언어로 대상이 32개(2026-11 기준) — 사이트가 느린 날 전체 타임아웃을 넘겨
       // 최종 리포트 저장이 날아가지 않도록, 안전 시점 이후엔 남은 항목을 스킵한다.
       if (budgetHit('STEP4·다운로드')) {
         step4Stats.skipped = toolTargets.length - step4Stats.verified;
@@ -2492,7 +2540,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
   // 주소 정상 = 3xx · 200 · 206(+Content-Range). 단 2xx 인데 text/html 이면 CDN 이 없는 파일에
   // 오류 페이지를 준 것이라 실패로 본다(octet-stream 같은 느슨한 타입은 재생되므로 통과).
   // 등급: 요소의 소스가 전부 죽음 → WARN(화면에 영상 없음) · 일부만 죽음 → 통과(폴백 누락은 로그에만).
-  const VIDEO_PROBE_CONCURRENCY = 6; // 65건 안팎을 직렬로 돌면 14초 — 예산(510초) 여유를 위해 묶어서 보낸다
+  const VIDEO_PROBE_CONCURRENCY = 6; // 65건 안팎을 직렬로 돌면 14초 — 예산 여유를 위해 묶어서 보낸다
   stepMark('STEP 4-2');
   await test.step('STEP 4-2 · 영상 주소 확인', async () => {
     type VideoProbe = { ok: boolean; status: number; contentType: string; contentRange: string; reason: string; retrySkipped?: 'budget'; recovered?: string };
@@ -2644,7 +2692,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
         const termPagesFound = new Set<string>(); // depth 무관하게 term 페이지 수집
 
         async function crawlPage(pageUrl: string, depth: number) {
-          // 전체 test 타임아웃(10분) 전에 크롤을 자진 종료 — 크롤이 밀려 최종 리포트
+          // 전체 test 타임아웃 전에 크롤을 자진 종료 — 크롤이 밀려 최종 리포트
           // 저장까지 못 가는 상황 방지. 예산 초과 시 남은 링크는 스킵하고 정상 종료.
           if (outOfBudget()) { crawlTruncated = true; return; }
           const cleanUrl = pageUrl.split('?')[0];
@@ -2870,17 +2918,19 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     }
     // 개별 회복은 항상 INFO로 기록한다 — INFO는 증거 이미지 의무 대상이 아니다(recordIssue 규칙).
     for (const r of intermittentRecoveries) await recordIssue(r);
-    const recoveryFingerprints = new Set(intermittentRecoveries.map(r => r.fingerprint ?? fingerprintOf(r)));
+    const recoverySignals = countRecoverySignals(intermittentRecoveries.map(r => ({
+      fingerprint: r.fingerprint ?? fingerprintOf(r), group: recoveryGroups.get(r),
+    })));
     const targets = [...new Set(intermittentRecoveries.map(r => r.url))].join(', ');
     const recoveryDetails = intermittentRecoveries.map((recovery, index) => [
       `[${index + 1}] ${recovery.step} · ${recovery.lang}`,
       recovery.url,
       recovery.symptom,
     ].join('\n'));
-    if (recoveryFingerprints.size >= INTERMITTENT_WARN_THRESHOLD) {
+    if (recoverySignals >= INTERMITTENT_WARN_THRESHOLD) {
       warnCount++;
       const ts = kstNow();
-      const symptom = `오리진 간헐 불안정 — 재시도 회복 ${intermittentRecoveries.length}건 · 지문 ${recoveryFingerprints.size}종 (임계 ${INTERMITTENT_WARN_THRESHOLD}종)`;
+      const symptom = `오리진 간헐 불안정 — 재시도 회복 ${intermittentRecoveries.length}건 · 지문 ${recoverySignals}종 (임계 ${INTERMITTENT_WARN_THRESHOLD}종)`;
       console.log(`[WARN][간헐] ${symptom}: ${targets} @ ${ts}`);
       // 종합 1건(WARN) + 개별 근거(INFO)를 함께 남겨 개발팀이 어느 경로가 흔들렸는지 볼 수 있게 한다.
       await recordIssue({
@@ -2889,7 +2939,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
       });
     } else {
       // 지문 1종은 정상 범위(단일 경로 순간 지연) — 런 상태를 바꾸지 않되 추이 관찰용으로 로그만 남긴다.
-      console.log(`[INFO][간헐] 재시도 회복 ${intermittentRecoveries.length}건 · 지문 ${recoveryFingerprints.size}종 (임계 ${INTERMITTENT_WARN_THRESHOLD}종 미만 → 런 상태 미반영): ${targets}`);
+      console.log(`[INFO][간헐] 재시도 회복 ${intermittentRecoveries.length}건 · 지문 ${recoverySignals}종 (임계 ${INTERMITTENT_WARN_THRESHOLD}종 미만 → 런 상태 미반영): ${targets}`);
     }
     await test.info().attach('간헐 회복 내역', {
       body: intermittentRecoveries
@@ -3121,7 +3171,7 @@ test('이지랩 서비스 통합 점검 (서버 / API / UI)', async ({ page }) =
     runId: RUN_ID,
     // 변경 전후 요청량 A/B 비교용 계측 — 같은 러너에서 HC_NET_POLICY 를 바꿔 연속 실행해 비교한다.
     netPolicy: NET_POLICY_ON ? 'on' : 'off',
-    // STEP2 대기 계측 — 순수 관측값이며 판정에 쓰지 않는다.
+    // STEP2 대기 계측 — PASS·FAIL 판정에는 쓰지 않는다.
     // endpoints 전체 목록은 용량이 커질 수 있어 report-status.json 에는 요약만 싣고,
     // 전수 집합은 별도 파일(api-observation.json)과 해시로 남긴다.
     apiObservation: apiObservation.map(o => ({

@@ -2,7 +2,7 @@
  * 일회성 진단 — 현재 STEP2 대기가 API를 자르고 있는지 확인한다.
  *
  * 헬스체크 본체는 건드리지 않는다. 여기서는 같은 조건으로 페이지만 열어,
- *   [A] 현재 대기 시점(networkidle 8s + 고정 2s)까지 관측된 집합
+ *   [A] 현재 대기 시점(load 뒤 자사 API 가 3초간 조용, 상한 10초)까지 관측된 집합
  *   [B] navigation 시작 후 15초까지 계속 관측한 집합
  * 을 비교해 '현재 대기가 놓치는 요청·엔드포인트'를 뽑는다.
  *
@@ -17,8 +17,9 @@ const { chromium } = pw;
 const BASE = 'https://ezlab.im';
 const LANGS = ['ko', 'en', 'jp', 'tw'];
 const OBSERVE_MS = 15000;          // navigation 시작 기준 총 관찰 시간
-const IDLE_TIMEOUT_MS = 8000;      // 현재 코드와 동일
-const SETTLE_MS = 2000;            // 현재 코드와 동일
+// 아래 두 값과 종료 조건은 tests/judgment-rules.ts 의 API_QUIET_MS·API_WAIT_MAX_MS·judgeApiWait 와 같아야 한다.
+const QUIET_MS = 3000;
+const WAIT_MAX_MS = 10000;
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 // 아래 두 정규식은 tests/ezlab.spec.ts 의 OWN_HOST_RE·BEACON_RE 와 같아야 한다(본체를 고치면 여기도 고친다).
@@ -63,7 +64,15 @@ for (const lang of LANGS) {
     if (!navStart || !isApi(req)) return;
     events.push({ t: Date.now() - navStart, key: `${req.method()} ${req.url().split('?')[0]}` });
   };
+  const inFlight = new Set();
+  let lastActivityAt = 0;
+  const onStart = req => { if (navStart && isApi(req)) { inFlight.add(req); lastActivityAt = Date.now(); } };
+  const onSettled = req => { if (inFlight.delete(req)) lastActivityAt = Date.now(); };
+  const onRes = res => onSettled(res.request());
   page.on('request', onReq);
+  page.on('request', onStart);
+  page.on('response', onRes);
+  page.on('requestfailed', onSettled);
 
   let idleOutcome = 'not-run';
   let waitEndMs = 0;
@@ -71,10 +80,16 @@ for (const lang of LANGS) {
     navStart = Date.now();
     await page.goto(`${BASE}/${lang}`, { waitUntil: 'domcontentloaded', timeout: 20000 });
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-    await page.waitForLoadState('networkidle', { timeout: IDLE_TIMEOUT_MS })
-      .then(() => { idleOutcome = 'resolved'; })
-      .catch(e => { idleOutcome = /Timeout/i.test(e?.message ?? '') ? 'timeout' : 'error'; });
-    await page.waitForTimeout(SETTLE_MS);
+    const waitStart = Date.now();
+    let loadedAt = null;
+    void page.waitForLoadState('load', { timeout: WAIT_MAX_MS }).then(() => { loadedAt = Date.now(); }, () => {});
+    for (;;) {
+      const now = Date.now();
+      if (loadedAt !== null && now - loadedAt >= QUIET_MS && events.length > 0
+          && inFlight.size === 0 && now - lastActivityAt >= QUIET_MS) { idleOutcome = 'resolved'; break; }
+      if (now - waitStart >= WAIT_MAX_MS) { idleOutcome = 'timeout'; break; }
+      await page.waitForTimeout(100);
+    }
     waitEndMs = Date.now() - navStart;                 // [A] 현재 대기가 끝나는 시점
     const remain = OBSERVE_MS - waitEndMs;
     if (remain > 0) await page.waitForTimeout(remain); // [B] 15초까지 계속 관측
@@ -82,6 +97,9 @@ for (const lang of LANGS) {
     console.error(`[${policy}/${lang}] 진입 실패: ${String(e).split('\n')[0]}`);
   } finally {
     page.off('request', onReq);
+    page.off('request', onStart);
+    page.off('response', onRes);
+    page.off('requestfailed', onSettled);
   }
 
   const atWait = events.filter(e => e.t <= waitEndMs);

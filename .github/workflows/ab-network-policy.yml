@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       repeats:
-        description: '각 조건당 반복 횟수 (권장 2~3, 순서 교차 적용)'
+        description: '각 조건당 반복 횟수 (권장 2~3, 잡 제한 90분이라 최대 3)'
         required: false
         default: '2'
       threshold:
@@ -208,9 +208,9 @@ jobs:
           print(f"  실행 시간          : {o['sec']:.0f}s → {n['sec']:.0f}s  ({d_sec:+.1f}%)")
           print(f"\n임계: 브라우저 자사 요청 증가 {threshold:+.0f}% 이내")
 
-          # 실행 시간이 8.5분(REPORT_SAFETY_MS) 예산을 넘으면 STEP이 잘려 점검이 축소된다.
+          # 실행 시간이 11분(judgment-rules.ts 의 REPORT_SAFETY_MS) 예산을 넘으면 STEP이 잘려 점검이 축소된다.
           # 증거 수집 추가분과 정책 오버헤드가 합쳐져 예산을 넘지 않는지 여기서 함께 막는다.
-          BUDGET_SEC = 510
+          BUDGET_SEC = 660
           over = [(p, d.get('durationSec', 0)) for p in ('off', 'on')
                   for _, d in rows[p] if d.get('durationSec', 0) > BUDGET_SEC]
           if over:

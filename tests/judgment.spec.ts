@@ -10,6 +10,7 @@
  * (본체에서 export 하려면 test 함수 밖으로 빼야 하는데, 그 리팩터링은 별도 작업으로 둔다)
  */
 import { test, expect } from '@playwright/test';
+import * as fs from 'fs';
 import {
   diagnosticCardHtml,
   makeResponseBodySnippet,
@@ -30,6 +31,12 @@ import {
   judgeMaintenance,
   visibleTextFromHtml,
   isNavigationAbort,
+  judgeApiWait,
+  countRecoverySignals,
+  API_QUIET_MS,
+  API_WAIT_MAX_MS,
+  REPORT_SAFETY_MS,
+  TEST_TIMEOUT_MS,
 } from './judgment-rules';
 
 // ── ezlab.spec.ts 와 동일한 판정 규칙 ───────────────────────────────
@@ -635,18 +642,33 @@ test.describe('STEP2 API 관측자', () => {
     expect(obs.en.lastSettledMs).toBeNull();
   });
 
-  test('networkIdle 대기가 실행되지 않으면 resolved 로 남지 않는다', () => {
-    // 진입 실패로 대기 자체가 안 돌면 not-run 이어야 한다 — resolved 로 두면 '정상 완료'로 오독된다.
-    const initial: 'not-run' | 'resolved' | 'timeout' | 'error' = 'not-run';
-    expect(initial).toBe('not-run');
-    const outcomes = {
-      성공:   'resolved',
-      타임아웃: /Timeout/i.test('Timeout 8000ms exceeded') ? 'timeout' : 'error',
-      기타오류: /Timeout/i.test('Target closed') ? 'timeout' : 'error',
-    };
-    expect(outcomes.성공).toBe('resolved');
-    expect(outcomes.타임아웃).toBe('timeout');
-    expect(outcomes.기타오류).toBe('error');
+  test.describe('자사 API 대기 종료 규칙', () => {
+    const quiet = { elapsedMs: 4000, sinceLoadMs: API_QUIET_MS, requests: 40, inFlight: 0, sinceActivityMs: API_QUIET_MS };
+    test('load 뒤 자사 API 가 조용하면 상한 전에 끝낸다', () => {
+      expect(judgeApiWait(quiet)).toBe('resolved');
+    });
+    const notYet: [string, Partial<typeof quiet> | { sinceLoadMs: null }][] = [
+      ['load 전',                       { sinceLoadMs: null }],
+      ['load 직후',                     { sinceLoadMs: API_QUIET_MS - 1 }],
+      ['요청이 한 건도 없음',             { requests: 0 }],
+      ['응답을 기다리는 요청이 있음',      { inFlight: 1 }],
+      ['방금 요청·응답이 있었음',         { sinceActivityMs: API_QUIET_MS - 1 }],
+    ];
+    for (const [desc, patch] of notYet) {
+      test(`${desc} → 계속 기다리고, 상한에서는 timeout`, () => {
+        expect(judgeApiWait({ ...quiet, ...patch })).toBe('waiting');
+        expect(judgeApiWait({ ...quiet, ...patch, elapsedMs: API_WAIT_MAX_MS })).toBe('timeout');
+      });
+    }
+    test('기준값 고정 — 조용한 시간을 줄이면 늦은 API 를 놓치고, 상한을 바꾸면 예전 대기(10초)와 달라진다', () => {
+      expect(API_QUIET_MS).toBeGreaterThanOrEqual(3000);
+      expect(API_WAIT_MAX_MS).toBe(10_000);
+    });
+    test('probe 스크립트의 대기 값이 본체와 같다', () => {
+      const probe = fs.readFileSync('scripts/probe_api_wait.mjs', 'utf-8');
+      expect(Number(/const QUIET_MS = (\d+)/.exec(probe)?.[1])).toBe(API_QUIET_MS);
+      expect(Number(/const WAIT_MAX_MS = (\d+)/.exec(probe)?.[1])).toBe(API_WAIT_MAX_MS);
+    });
   });
 
   test('관측자는 판정 저장소(apiRecords)를 변경하지 않는다', () => {
@@ -802,11 +824,9 @@ const shouldRetryStatus = (
 };
 
 // 예산 게이트 — 본체는 Date.now() - testStartTime 을 쓰지만 규칙 검증엔 경과 시간을 인자로 받는다.
-// 기준은 전체 타임아웃(600s)이 아니라 안전 예산(REPORT_SAFETY_MS, 510s)이다. 재시도가 510s를
+// 기준은 전체 타임아웃이 아니라 안전 예산(REPORT_SAFETY_MS)이다. 재시도가 예산을
 // 넘겨 이어지면 이후 검사가 예산 가드에 걸려 스킵되고 coverageComplete=false 가 되기 때문이다.
-// 510~600s 구간은 증거 생성·리포트 저장 여유로 남긴다.
-const TEST_TIMEOUT_MS = 600000;
-const REPORT_SAFETY_MS = 8.5 * 60 * 1000; // 510s
+// 예산 이후 ~ 전체 타임아웃 구간은 증거 생성·리포트 저장 여유로 남긴다. 두 값은 본체와 같은 것을 import 한다.
 const retryBudgetOk = (elapsedMs: number, backoffMs: number, requestTimeoutMs: number) =>
   elapsedMs + backoffMs + requestTimeoutMs <= REPORT_SAFETY_MS;
 
@@ -845,26 +865,34 @@ test.describe('재시도 예산 게이트', () => {
   test('여유가 충분하면 재시도 허용', () => {
     expect(retryBudgetOk(60_000, 2000, 12_000)).toBe(true);
   });
-  test('경과 500초 — 재시도를 생략하고 최초 실패로 확정한다', () => {
-    expect(retryBudgetOk(500_000, 2000, 12_000)).toBe(false);
+  test('예산 10초 전 — 재시도를 생략하고 최초 실패로 확정한다', () => {
+    expect(retryBudgetOk(REPORT_SAFETY_MS - 10_000, 2000, 12_000)).toBe(false);
   });
-  test('경계값: 510s − 백오프 − timeout 까지가 허용 한계', () => {
-    // 510 − 2 − 15 = 493s 경과까지는 허용, 그 뒤는 차단
-    expect(retryBudgetOk(493_000, 2000, 15_000)).toBe(true);
-    expect(retryBudgetOk(493_001, 2000, 15_000)).toBe(false);
+  test('경계값: 예산(660초) − 백오프 − timeout 까지가 허용 한계', () => {
+    // 660 − 2 − 15 = 643s 경과까지는 허용, 그 뒤는 차단
+    expect(retryBudgetOk(643_000, 2000, 15_000)).toBe(true);
+    expect(retryBudgetOk(643_001, 2000, 15_000)).toBe(false);
   });
-  test('안전 예산(510초)을 넘겨 이어지는 재시도는 허용되지 않는다', () => {
+  test('안전 예산(660초)을 넘겨 이어지는 재시도는 허용되지 않는다', () => {
     // 이 게이트가 보장하는 것은 '재시도 경로'뿐이다 — 최초 요청·locator·증거 생성 등 다른 await는
-    // 통제하지 못하므로 런 전체가 600초 안에 끝난다거나 리포트가 저장된다는 보장은 아니다.
+    // 통제하지 못하므로 런 전체가 전체 타임아웃 안에 끝난다거나 리포트가 저장된다는 보장은 아니다.
     const worstEnd = (elapsed: number, backoff: number, timeout: number) => elapsed + backoff + timeout;
-    for (const [elapsed, backoff, timeout] of [[493_000, 2000, 15_000], [400_000, 4000, 20_000], [0, 2000, 12_000]] as const) {
+    for (const [elapsed, backoff, timeout] of [[643_000, 2000, 15_000], [400_000, 4000, 20_000], [0, 2000, 12_000]] as const) {
       if (retryBudgetOk(elapsed, backoff, timeout)) {
         expect(worstEnd(elapsed, backoff, timeout)).toBeLessThanOrEqual(REPORT_SAFETY_MS);
       }
     }
-    // 510~600초 구간은 재시도가 아니라 증거·리포트 저장 여유로 남긴다.
-    expect(retryBudgetOk(520_000, 2000, 12_000)).toBe(false);
-    expect(REPORT_SAFETY_MS).toBeLessThan(TEST_TIMEOUT_MS);
+    // 예산 이후 구간은 재시도가 아니라 증거·리포트 저장 여유로 남긴다(예전과 같은 90초 이상).
+    expect(retryBudgetOk(REPORT_SAFETY_MS + 10_000, 2000, 12_000)).toBe(false);
+    expect(TEST_TIMEOUT_MS - REPORT_SAFETY_MS).toBeGreaterThanOrEqual(90_000);
+  });
+  test('시간 제한이 워크플로 설정과 맞는다', () => {
+    // 단계 제한이 먼저 걸리면 리포트가 안 남고, 비교 게이트의 예산이 다르면 잘린 런을 통과시킨다.
+    const health = fs.readFileSync('.github/workflows/ezlab-health-check.yml', 'utf-8');
+    const stepMin = Number(/- name: 테스트 실행\n\s+timeout-minutes: (\d+)/.exec(health)?.[1]);
+    expect(TEST_TIMEOUT_MS).toBeLessThan(stepMin * 60_000);
+    const ab = fs.readFileSync('.github/workflows/ab-network-policy.yml', 'utf-8');
+    expect(Number(/BUDGET_SEC = (\d+)/.exec(ab)?.[1]) * 1000).toBe(REPORT_SAFETY_MS);
   });
   test('예산 부족 시 기록: retrySkipped=budget + 최초 실패 상태 유지', () => {
     // 본체 헬퍼(gotoWithRetry 등)의 규칙을 시뮬레이션: 게이트에 걸리면 재시도 없이
@@ -878,7 +906,7 @@ test.describe('재시도 예산 게이트', () => {
       }
       return { status: firstStatus, attempts, retrySkipped };
     };
-    const r = simulate(503, 500_000);
+    const r = simulate(503, REPORT_SAFETY_MS - 10_000);
     expect(r.retrySkipped).toBe('budget');
     expect(r.attempts).toBe(1);       // 재시도 없이
     expect(r.status).toBe(503);       // 최초 실패로 확정
@@ -939,11 +967,11 @@ test.describe('이미지 재시도 판정', () => {
 // 개별 회복은 INFO(스코어 미반영), 서로 다른 '정규화 지문'이 임계치(2종) 이상일 때만 종합 WARN.
 test.describe('간헐 회복 종합 판정', () => {
   const INTERMITTENT_WARN_THRESHOLD = 2;
-  type Recovery = { url: string; severity: 'INFO' };
+  type Recovery = { url: string; severity: 'INFO'; group?: string };
   const fp = (url: string) => { const u = new URL(url); return `${u.hostname}${u.pathname}|OTHER`; };
   const judgeIntermittent = (recoveries: Recovery[]) => {
-    const fingerprints = new Set(recoveries.map(r => fp(r.url)));
-    return { escalateWarn: fingerprints.size >= INTERMITTENT_WARN_THRESHOLD, fingerprints: fingerprints.size };
+    const signals = countRecoverySignals(recoveries.map(r => ({ fingerprint: fp(r.url), group: r.group })));
+    return { escalateWarn: signals >= INTERMITTENT_WARN_THRESHOLD, signals };
   };
 
   test('개별 회복 기록의 등급은 INFO', () => {
@@ -957,7 +985,7 @@ test.describe('간헐 회복 종합 판정', () => {
       { url: `${B}/ko/tool/ezcapture`, severity: 'INFO' },
       { url: `${B}/ko/tool/ezcapture?b=3`, severity: 'INFO' },
     ]);
-    expect(r.fingerprints).toBe(1);
+    expect(r.signals).toBe(1);
     expect(r.escalateWarn).toBe(false);
   });
   test('서로 다른 지문 2종 회복 → 종합 WARN 승격', () => {
@@ -966,6 +994,19 @@ test.describe('간헐 회복 종합 판정', () => {
       { url: `${B}/ko/login`, severity: 'INFO' },
     ]);
     expect(r.escalateWarn).toBe(true);
+  });
+  const img = (name: string, group?: string): Recovery => ({ url: `${B}/img/${name}.png`, severity: 'INFO', group });
+  test('동시에 보낸 한 묶음에서 함께 회복한 4건 → 순단 한 번이므로 WARN 없음', () => {
+    const r = judgeIntermittent([img('a', 'ko-0'), img('b', 'ko-0'), img('c', 'ko-0'), img('d', 'ko-0')]);
+    expect(r.signals).toBe(1);
+    expect(r.escalateWarn).toBe(false);
+  });
+  test('다른 묶음 · 묶음 밖의 다른 경로에서 회복 → WARN 승격', () => {
+    expect(judgeIntermittent([img('a', 'ko-0'), img('b', 'ko-4')]).escalateWarn).toBe(true);
+    expect(judgeIntermittent([img('a', 'ko-0'), { url: `${B}/ko/login`, severity: 'INFO' }]).escalateWarn).toBe(true);
+  });
+  test('같은 이미지가 두 묶음에서 회복 → 묶음이 달라도 하나로 이어 센다', () => {
+    expect(judgeIntermittent([img('a', 'ko-0'), img('b', 'ko-4'), img('a', 'ko-4')]).signals).toBe(1);
   });
   test('회복 1건 → 런 상태 미반영', () => {
     expect(judgeIntermittent([{ url: `${B}/ko/login`, severity: 'INFO' }]).escalateWarn).toBe(false);
